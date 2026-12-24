@@ -3,12 +3,9 @@ package com.example.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,69 +19,71 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Login
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import com.example.R
-import com.example.data.local.UserEntity
-import com.example.data.local.YardEntity
-import com.example.data.repository.YardExpenseRepository
+import com.example.data.firebase.attemptAutoSignIn
+import com.example.data.firebase.onGoogleSignInClicked
 import com.example.ui.components.AppLogoBadge
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LoginScreen(
-    yards: List<YardEntity>,
-    workers: List<UserEntity>,
-    isBusy: Boolean,
-    errorMessage: String?,
-    onClearError: () -> Unit,
-    onLogin: (usernameOrPhone: String, password: String) -> Unit,
+    onAuthSuccess: () -> Unit = {},
+    initialErrorMessage: String? = null,
+    onRetryConnection: (() -> Unit)? = null,
 ) {
-    var username by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var showPassword by rememberSaveable { mutableStateOf(false) }
-    var showQuickAccounts by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
+    var isBusy by rememberSaveable { mutableStateOf(false) }
+    var errorMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    val displayedError = errorMessage ?: initialErrorMessage
+
+    LaunchedEffect(credentialManager, initialErrorMessage) {
+        if (initialErrorMessage != null) return@LaunchedEffect
+        val manager = credentialManager ?: return@LaunchedEffect
+        attemptAutoSignIn(
+            context = context,
+            credentialManager = manager,
+            onAuthSuccess = onAuthSuccess,
+            onUnauthenticated = {},
+            scope = scope,
+        )
+    }
 
     val primaryGlow = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
     val bgColor = MaterialTheme.colorScheme.background
@@ -94,15 +93,19 @@ fun LoginScreen(
             .fillMaxSize()
             .background(bgColor)
             .drawBehind {
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = listOf(primaryGlow, Color.Transparent),
-                        center = Offset(size.width * 0.5f, size.height * 0.14f),
-                        radius = size.maxDimension * 0.48f,
-                    ),
-                    center = Offset(size.width * 0.5f, size.height * 0.14f),
-                    radius = size.maxDimension * 0.48f,
-                )
+                val glowRadius = size.maxDimension * 0.48f
+                if (glowRadius > 0f && glowRadius.isFinite()) {
+                    val center = Offset(size.width * 0.5f, size.height * 0.14f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(primaryGlow, Color.Transparent),
+                            center = center,
+                            radius = glowRadius,
+                        ),
+                        center = center,
+                        radius = glowRadius,
+                    )
+                }
             }
             .safeDrawingPadding()
             .imePadding(),
@@ -116,7 +119,7 @@ fun LoginScreen(
                 .padding(horizontal = 20.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             AppLogoBadge(
                 size = 76.dp,
@@ -142,170 +145,153 @@ fun LoginScreen(
                 textAlign = TextAlign.Center,
             )
 
-            Spacer(modifier = Modifier.height(30.dp))
+            Spacer(modifier = Modifier.height(34.dp))
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                shadowElevation = 2.dp,
+                tonalElevation = 1.dp,
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                        .padding(horizontal = 22.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
                         text = stringResource(R.string.login_title),
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = stringResource(R.string.login_subtitle),
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "سجّل دخولك بحساب Google لحفظ ومزامنة مصاريف الساحات بأمان على السحابة",
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                     )
 
                     Spacer(modifier = Modifier.height(20.dp))
 
-                    Text(
-                        text = stringResource(R.string.login_username_label),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = {
-                            username = it
-                            onClearError()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("username_input"),
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.login_username_hint),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Outlined.Person,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                        singleLine = true,
+                    Surface(
                         shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.35f),
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    )
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Text(
-                        text = stringResource(R.string.login_password_label),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = {
-                            password = it
-                            onClearError()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("password_input"),
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.login_password_hint),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            )
-                        },
-                        leadingIcon = {
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Icon(
-                                imageVector = Icons.Outlined.Lock,
+                                imageVector = Icons.Rounded.CloudDone,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
                             )
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { showPassword = !showPassword },
-                                modifier = Modifier.testTag("toggle_password_visibility"),
-                            ) {
-                                Icon(
-                                    imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = stringResource(R.string.cd_toggle_password),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.35f),
-                        ),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Done,
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = { onLogin(username, password) },
-                        ),
-                    )
+                            Text(
+                                text = "مزامنة فورية عبر Firebase Firestore مع عزل صلاحيات المدير والعمال",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
 
-                    AnimatedVisibility(visible = errorMessage != null) {
+                    AnimatedVisibility(visible = displayedError != null) {
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 14.dp),
+                                .padding(top = 16.dp)
+                                .testTag("login_error_banner"),
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.errorContainer,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    text = errorMessage.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = displayedError.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                }
+                                if (onRetryConnection != null) {
+                                    TextButton(
+                                        onClick = {
+                                            errorMessage = null
+                                            onRetryConnection()
+                                        },
+                                        modifier = Modifier
+                                            .align(Alignment.End)
+                                            .testTag("retry_firebase_button"),
+                                    ) {
+                                        Text(
+                                            text = "إعادة المحاولة",
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(22.dp))
+                    Spacer(modifier = Modifier.height(24.dp))
 
                     Button(
-                        onClick = { onLogin(username, password) },
+                        onClick = {
+                            if (initialErrorMessage != null) {
+                                errorMessage = initialErrorMessage
+                                onRetryConnection?.invoke()
+                                return@Button
+                            }
+                            val manager = credentialManager
+                            if (manager == null) {
+                                errorMessage = "خدمات تسجيل الدخول بحساب Google غير متوفرة حالياً"
+                                return@Button
+                            }
+                            errorMessage = null
+                            isBusy = true
+                            onGoogleSignInClicked(
+                                context = context,
+                                credentialManager = manager,
+                                scope = scope,
+                                onAuthSuccess = {
+                                    isBusy = false
+                                    onAuthSuccess()
+                                },
+                                onAuthError = { msg ->
+                                    isBusy = false
+                                    errorMessage = msg
+                                },
+                                onAuthCancelled = {
+                                    isBusy = false
+                                },
+                            )
+                        },
                         enabled = !isBusy,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(54.dp)
-                            .testTag("login_button"),
+                            .testTag("google_sign_in_button"),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
@@ -320,13 +306,13 @@ fun LoginScreen(
                             )
                         } else {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Login,
+                                imageVector = Icons.Rounded.AccountCircle,
                                 contentDescription = null,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(22.dp),
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = stringResource(R.string.login_button),
+                                text = "تسجيل الدخول بحساب Google",
                                 style = MaterialTheme.typography.titleMedium,
                             )
                         }
@@ -335,109 +321,6 @@ fun LoginScreen(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
-
-            // Helpful quick-reference card for pre-created manager & worker accounts
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .clickable { showQuickAccounts = !showQuickAccounts }
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "حسابات الدخول الافتراضية (الرمز: ${YardExpenseRepository.DEFAULT_INITIAL_PASSWORD})",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Icon(
-                            imageVector = if (showQuickAccounts) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showQuickAccounts) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "اضغط على أي حساب لتعبئة بياناته مباشرة:",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                QuickAccountChip(
-                                    label = "خضير (مدير)",
-                                    onClick = {
-                                        username = "خضير"
-                                        password = YardExpenseRepository.DEFAULT_INITIAL_PASSWORD
-                                        onClearError()
-                                    },
-                                )
-                                workers.forEach { worker ->
-                                    val yardName = yards.firstOrNull { it.id == worker.assignedYardId }?.name
-                                    val shortYard = yardName?.removePrefix("ساحة ") ?: "بدون ساحة"
-                                    QuickAccountChip(
-                                        label = "${worker.fullName} ($shortYard)",
-                                        onClick = {
-                                            username = worker.username
-                                            password = YardExpenseRepository.DEFAULT_INITIAL_PASSWORD
-                                            onClearError()
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-    }
-}
-
-@Composable
-private fun QuickAccountChip(
-    label: String,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
-        color = Color.Transparent,
-        shape = RoundedCornerShape(12.dp),
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Surface(
-                shape = RoundedCornerShape(50),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            ) {
-                Text(
-                    text = label,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
         }
     }
 }

@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile scoped to Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown inside the app."
+        },
+        "email": {
+          "type": "string",
+          "description": "Google account email address (optional PII)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["MANAGER", "WORKER"],
+          "description": "Application role. MANAGER is restricted to bootstrapped manager."
+        },
+        "assignedYardId": {
+          "type": "integer",
+          "description": "Optional numeric ID of the worker's assigned yard."
+        },
+        "phone": {
+          "type": "string",
+          "description": "Optional contact phone number."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["ownerUid", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "Yard": {
+      "title": "Yard",
+      "description": "Work yard definition used to categorize expenses.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who created the yard."
+        },
+        "numericId": {
+          "type": "integer",
+          "description": "Stable numeric yard identifier used in UI tables and snapshots."
+        },
+        "name": {
+          "type": "string",
+          "description": "Arabic yard name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["ownerUid", "numericId", "name", "createdAt", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Recorded yard expense entry in Iraqi Dinars (IQD).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who recorded the expense."
+        },
+        "numericId": {
+          "type": "integer",
+          "description": "Numeric identifier for UI parity with local Room records."
+        },
+        "yardId": {
+          "type": "integer",
+          "description": "Numeric ID of the yard for this expense."
+        },
+        "userId": {
+          "type": "integer",
+          "description": "Numeric local user ID snapshot."
+        },
+        "yardNameSnapshot": {
+          "type": "string",
+          "description": "Snapshot of the yard name at recording time."
+        },
+        "userNameSnapshot": {
+          "type": "string",
+          "description": "Snapshot of the user name at recording time."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL"],
+          "description": "Expense category."
+        },
+        "amountIqd": {
+          "type": "integer",
+          "description": "Amount in Iraqi Dinars (>= 1)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional note describing the expense."
+        },
+        "audited": {
+          "type": "boolean",
+          "description": "Whether the manager has audited this expense."
+        },
+        "auditedByName": {
+          "type": "string",
+          "description": "Optional manager name who audited the record."
+        },
+        "auditedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when audited via FieldValue.serverTimestamp()."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "numericId",
+        "yardId",
+        "userId",
+        "yardNameSnapshot",
+        "userNameSnapshot",
+        "category",
+        "amountIqd",
+        "note",
+        "audited",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ReceivedAmount": {
+      "title": "ReceivedAmount",
+      "description": "Incoming funds received from Exchange or Manager in IQD.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who logged the receipt."
+        },
+        "numericId": {
+          "type": "integer",
+          "description": "Numeric identifier for UI parity."
+        },
+        "yardId": {
+          "type": "integer",
+          "description": "Numeric yard ID."
+        },
+        "userId": {
+          "type": "integer",
+          "description": "Numeric user ID snapshot."
+        },
+        "yardNameSnapshot": {
+          "type": "string",
+          "description": "Snapshot of the yard name."
+        },
+        "userNameSnapshot": {
+          "type": "string",
+          "description": "Snapshot of the user name."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["EXCHANGE", "MANAGER"],
+          "description": "Source of received funds."
+        },
+        "amountIqd": {
+          "type": "integer",
+          "description": "Amount received in Iraqi Dinars (>= 1)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional note."
+        },
+        "audited": {
+          "type": "boolean",
+          "description": "Whether the manager has audited this received entry."
+        },
+        "auditedByName": {
+          "type": "string",
+          "description": "Optional auditor name."
+        },
+        "auditedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when audited."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "numericId",
+        "yardId",
+        "userId",
+        "yardNameSnapshot",
+        "userNameSnapshot",
+        "source",
+        "amountIqd",
+        "note",
+        "audited",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Expense notification alert for the manager.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the actor who triggered the notification."
+        },
+        "numericId": {
+          "type": "integer",
+          "description": "Numeric notification ID."
+        },
+        "yardId": {
+          "type": "integer",
+          "description": "Numeric yard ID."
+        },
+        "yardName": {
+          "type": "string",
+          "description": "Yard name snapshot."
+        },
+        "userName": {
+          "type": "string",
+          "description": "User name snapshot."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL"],
+          "description": "Expense category."
+        },
+        "amountIqd": {
+          "type": "integer",
+          "description": "Expense amount in IQD."
+        },
+        "note": {
+          "type": "string",
+          "description": "Notification summary note."
+        },
+        "read": {
+          "type": "boolean",
+          "description": "Whether the notification has been read by the manager."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "numericId",
+        "yardId",
+        "yardName",
+        "userName",
+        "category",
+        "amountIqd",
+        "note",
+        "read",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user private profile documents keyed by Firebase Auth UID."
+    },
+    "/yards/{yardId}": {
+      "schema": { "$ref": "#/entities/Yard" },
+      "description": "Work yard definitions."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Recorded yard expenses isolated by ownerUid with manager visibility."
+    },
+    "/received_amounts/{receivedId}": {
+      "schema": { "$ref": "#/entities/ReceivedAmount" },
+      "description": "Recorded received amounts isolated by ownerUid with manager visibility."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Expense notifications for manager review."
+    }
+  }
+}

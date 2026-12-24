@@ -1,6 +1,11 @@
 package com.example.data.repository
 
+import android.content.Context
+import android.util.Log
 import androidx.room.withTransaction
+import com.example.data.firebase.FirebaseService
+import com.example.data.firebase.OperationType
+import com.example.data.firebase.await
 import com.example.data.local.AppDatabase
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
@@ -13,7 +18,22 @@ import com.example.data.local.UserEntity
 import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
 import com.example.util.FormatUtils
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -22,7 +42,16 @@ sealed class RepoResult<out T> {
     data class Error(val message: String) : RepoResult<Nothing>()
 }
 
-class YardExpenseRepository(private val database: AppDatabase) {
+class YardExpenseRepository(
+    private val database: AppDatabase,
+    private val firestore: FirebaseFirestore,
+    private val auth: FirebaseAuth = Firebase.auth,
+) {
+    constructor(context: Context) : this(
+        database = AppDatabase.getInstance(context.applicationContext),
+        firestore = FirebaseService.getFirestore(context.applicationContext),
+        auth = FirebaseService.getAuth(context.applicationContext),
+    )
 
     private val yardDao = database.yardDao()
     private val userDao = database.userDao()
@@ -31,22 +60,186 @@ class YardExpenseRepository(private val database: AppDatabase) {
     private val notificationDao = database.notificationDao()
     private val sessionDao = database.sessionDao()
 
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seedMutex = Mutex()
 
-    val yardsFlow: Flow<List<YardEntity>> = yardDao.observeAllYards()
+    private val _expensesFlow = MutableStateFlow<List<ExpenseEntity>>(emptyList())
+    val expensesFlow: Flow<List<ExpenseEntity>> = _expensesFlow.asStateFlow()
+
+    private val _receivedAmountsFlow = MutableStateFlow<List<ReceivedAmountEntity>>(emptyList())
+    val receivedAmountsFlow: Flow<List<ReceivedAmountEntity>> = _receivedAmountsFlow.asStateFlow()
+
+    private val _notificationsFlow = MutableStateFlow<List<NotificationEntity>>(emptyList())
+    val notificationsFlow: Flow<List<NotificationEntity>> = _notificationsFlow.asStateFlow()
+
+    private val _unreadNotificationCountFlow = MutableStateFlow(0)
+    val unreadNotificationCountFlow: Flow<Int> = _unreadNotificationCountFlow.asStateFlow()
+
+    private val _yardsFlow = MutableStateFlow<List<YardEntity>>(emptyList())
+    val yardsFlow: Flow<List<YardEntity>> = _yardsFlow.asStateFlow()
+
     val usersFlow: Flow<List<UserEntity>> = userDao.observeAllUsers()
     val workersFlow: Flow<List<UserEntity>> = userDao.observeWorkers()
-    val expensesFlow: Flow<List<ExpenseEntity>> = expenseDao.observeAllExpenses()
-    val receivedAmountsFlow: Flow<List<ReceivedAmountEntity>> = receivedAmountDao.observeAllReceivedAmounts()
-    val notificationsFlow: Flow<List<NotificationEntity>> = notificationDao.observeAllNotifications()
-    val unreadNotificationCountFlow: Flow<Int> = notificationDao.observeUnreadCount()
     val sessionFlow: Flow<SessionEntity?> = sessionDao.observeSession()
 
+    private var activeListenerUid: String? = null
+    private var expensesListener: ListenerRegistration? = null
+    private var receivedListener: ListenerRegistration? = null
+    private var notificationsListener: ListenerRegistration? = null
+    private var yardsListener: ListenerRegistration? = null
+
+    init {
+        repoScope.launch {
+            try {
+                val initialYards = yardDao.getAllYards()
+                if (initialYards.isNotEmpty()) {
+                    _yardsFlow.value = initialYards
+                }
+                val initialExpenses = expenseDao.observeAllExpenses().firstOrNull() ?: emptyList()
+                if (initialExpenses.isNotEmpty()) {
+                    _expensesFlow.value = initialExpenses
+                }
+                val initialReceived = receivedAmountDao.observeAllReceivedAmounts().firstOrNull() ?: emptyList()
+                if (initialReceived.isNotEmpty()) {
+                    _receivedAmountsFlow.value = initialReceived
+                }
+                val initialNotifs = notificationDao.observeAllNotifications().firstOrNull() ?: emptyList()
+                if (initialNotifs.isNotEmpty()) {
+                    _notificationsFlow.value = initialNotifs
+                    _unreadNotificationCountFlow.value = initialNotifs.count { !it.isRead }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("YardExpenseRepository", "Local DB pre-fill skipped: ${e.message}")
+            }
+        }
+    }
+
+    private fun requireUserId(): String {
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+        }
+        return uid
+    }
+
     /**
-     * Ensures the 4 core yards, manager (خضير), and 4 workers exist on first launch.
-     * Passwords are salted and hashed with PBKDF2WithHmacSHA256 before saving.
+     * Attaches auth-gated Firestore real-time snapshot listeners for the signed-in user.
+     * Queries are strictly aligned with firestore.rules:
+     * - Bootstrapped manager sees all records.
+     * - Standard users query strictly with whereEqualTo("ownerUid", uid).
      */
-    suspend fun ensureSeeded() {
+    fun startListening(firebaseUser: FirebaseUser) {
+        val uid = firebaseUser.uid
+        if (uid.isBlank()) return
+        if (activeListenerUid == uid && expensesListener != null) return
+        stopListening()
+        activeListenerUid = uid
+
+        val isManager = FirebaseService.isBootstrappedManager(firebaseUser)
+
+        val expensesQuery = if (isManager) {
+            firestore.collection("expenses")
+        } else {
+            firestore.collection("expenses").whereEqualTo("ownerUid", uid)
+        }
+        expensesListener = expensesQuery.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                if (auth.currentUser?.uid == uid) {
+                    FirebaseService.handleFirestoreError(error, OperationType.LIST, "expenses")
+                }
+                return@addSnapshotListener
+            }
+            if (snapshot != null) {
+                val parsed = snapshot.documents
+                    .mapNotNull { FirebaseService.docToExpense(it) }
+                    .sortedByDescending { it.createdAt }
+                _expensesFlow.value = parsed
+            }
+        }
+
+        val receivedQuery = if (isManager) {
+            firestore.collection("received_amounts")
+        } else {
+            firestore.collection("received_amounts").whereEqualTo("ownerUid", uid)
+        }
+        receivedListener = receivedQuery.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                if (auth.currentUser?.uid == uid) {
+                    FirebaseService.handleFirestoreError(error, OperationType.LIST, "received_amounts")
+                }
+                return@addSnapshotListener
+            }
+            if (snapshot != null) {
+                val parsed = snapshot.documents
+                    .mapNotNull { FirebaseService.docToReceivedAmount(it) }
+                    .sortedByDescending { it.createdAt }
+                _receivedAmountsFlow.value = parsed
+            }
+        }
+
+        val notificationsQuery = if (isManager) {
+            firestore.collection("notifications")
+        } else {
+            firestore.collection("notifications").whereEqualTo("ownerUid", uid)
+        }
+        notificationsListener = notificationsQuery.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                if (auth.currentUser?.uid == uid) {
+                    FirebaseService.handleFirestoreError(error, OperationType.LIST, "notifications")
+                }
+                return@addSnapshotListener
+            }
+            if (snapshot != null) {
+                val parsed = snapshot.documents
+                    .mapNotNull { FirebaseService.docToNotification(it) }
+                    .sortedByDescending { it.createdAt }
+                _notificationsFlow.value = parsed
+                _unreadNotificationCountFlow.value = parsed.count { !it.isRead }
+            }
+        }
+
+        val yardsQuery = if (isManager) {
+            firestore.collection("yards")
+        } else {
+            firestore.collection("yards").whereEqualTo("ownerUid", uid)
+        }
+        yardsListener = yardsQuery.addSnapshotListener { snapshot, error ->
+            if (error != null) {
+                if (auth.currentUser?.uid == uid) {
+                    FirebaseService.handleFirestoreError(error, OperationType.LIST, "yards")
+                }
+                return@addSnapshotListener
+            }
+            if (snapshot != null && !snapshot.isEmpty) {
+                val parsed = snapshot.documents
+                    .mapNotNull { FirebaseService.docToYard(it) }
+                    .sortedBy { it.id }
+                if (parsed.isNotEmpty()) {
+                    _yardsFlow.value = parsed
+                }
+            }
+        }
+    }
+
+    fun stopListening() {
+        expensesListener?.remove()
+        expensesListener = null
+        receivedListener?.remove()
+        receivedListener = null
+        notificationsListener?.remove()
+        notificationsListener = null
+        yardsListener?.remove()
+        yardsListener = null
+        activeListenerUid = null
+    }
+
+    /**
+     * Ensures the 4 core local yards and default local directory exist for UI display.
+     * When the bootstrapped manager signs in, syncs those 4 default yards to Firestore if empty.
+     */
+    suspend fun ensureSeeded(firebaseUser: FirebaseUser? = auth.currentUser) {
         seedMutex.withLock {
             if (yardDao.countYards() == 0 && userDao.countUsers() == 0) {
                 database.withTransaction {
@@ -55,46 +248,46 @@ class YardExpenseRepository(private val database: AppDatabase) {
                     val indId = yardDao.insertYard(YardEntity(name = "ساحة الصناعي"))
                     val alexId = yardDao.insertYard(YardEntity(name = "ساحة الإسكندرية"))
 
-                    insertSeedUser(
-                        fullName = "خضير",
-                        username = "خضير",
-                        phone = "07701234567",
-                        initialPassword = DEFAULT_INITIAL_PASSWORD,
-                        role = UserRole.MANAGER,
-                        yardId = null,
-                    )
-                    insertSeedUser(
-                        fullName = "أبو حيدر",
-                        username = "أبو حيدر",
-                        phone = "07701111111",
-                        initialPassword = DEFAULT_INITIAL_PASSWORD,
-                        role = UserRole.WORKER,
-                        yardId = intlId,
-                    )
-                    insertSeedUser(
-                        fullName = "كاظم",
-                        username = "كاظم",
-                        phone = "07702222222",
-                        initialPassword = DEFAULT_INITIAL_PASSWORD,
-                        role = UserRole.WORKER,
-                        yardId = internalId,
-                    )
-                    insertSeedUser(
-                        fullName = "جاسم",
-                        username = "جاسم",
-                        phone = "07704444444",
-                        initialPassword = DEFAULT_INITIAL_PASSWORD,
-                        role = UserRole.WORKER,
-                        yardId = indId,
-                    )
-                    insertSeedUser(
-                        fullName = "صادق",
-                        username = "صادق",
-                        phone = "07703333333",
-                        initialPassword = DEFAULT_INITIAL_PASSWORD,
-                        role = UserRole.WORKER,
-                        yardId = alexId,
-                    )
+                    insertSeedUser("خضير", "خضير", "07701234567", DEFAULT_INITIAL_PASSWORD, UserRole.MANAGER, null)
+                    insertSeedUser("أبو حيدر", "أبو حيدر", "07701111111", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, intlId)
+                    insertSeedUser("كاظم", "كاظم", "07702222222", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, internalId)
+                    insertSeedUser("جاسم", "جاسم", "07704444444", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, indId)
+                    insertSeedUser("صادق", "صادق", "07703333333", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, alexId)
+                }
+            }
+
+            if (_yardsFlow.value.isEmpty()) {
+                _yardsFlow.value = yardDao.getAllYards()
+            }
+
+            if (firebaseUser != null && FirebaseService.isBootstrappedManager(firebaseUser)) {
+                try {
+                    val yardsSnapshot = firestore.collection("yards").limit(1).get().await()
+                    if (yardsSnapshot.isEmpty) {
+                        val defaultYards = yardDao.getAllYards().ifEmpty {
+                            listOf(
+                                YardEntity(id = 1L, name = "ساحة الدولي"),
+                                YardEntity(id = 2L, name = "ساحة الداخلي"),
+                                YardEntity(id = 3L, name = "ساحة الصناعي"),
+                                YardEntity(id = 4L, name = "ساحة الإسكندرية"),
+                            )
+                        }
+                        val uid = firebaseUser.uid
+                        for (yard in defaultYards) {
+                            val payload = mapOf(
+                                "ownerUid" to uid,
+                                "numericId" to yard.id,
+                                "name" to yard.name.take(100),
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp(),
+                            )
+                            firestore.collection("yards").document(yard.id.toString()).set(payload).await()
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FirebaseService.handleFirestoreError(e, OperationType.WRITE, "yards")
                 }
             }
         }
@@ -122,35 +315,100 @@ class YardExpenseRepository(private val database: AppDatabase) {
         )
     }
 
-    suspend fun login(identifierRaw: String, passwordRaw: String): RepoResult<UserEntity> {
-        val identifier = FormatUtils.convertArabicDigitsToLatin(identifierRaw.trim())
-        val password = FormatUtils.convertArabicDigitsToLatin(passwordRaw)
-        if (identifier.isEmpty()) {
-            return RepoResult.Error("يرجى إدخال اسم المستخدم أو رقم الهاتف")
-        }
-        if (password.isEmpty()) {
-            return RepoResult.Error("يرجى إدخال كلمة السر")
-        }
-        val user = userDao.findByUsernameOrPhone(identifier)
-            ?: userDao.findByUsernameOrPhone(identifierRaw.trim())
-            ?: return RepoResult.Error("اسم المستخدم أو كلمة السر غير صحيحة")
+    /**
+     * Synchronizes the authenticated Google user into Firestore /users/{uid}
+     * and local Room session state so all existing screens work unchanged.
+     */
+    suspend fun syncGoogleUserSession(firebaseUser: FirebaseUser): RepoResult<UserEntity> {
+        return try {
+            val uid = firebaseUser.uid
+            require(uid.isNotBlank()) { "Authenticated UID is blank" }
+            val isManager = FirebaseService.isBootstrappedManager(firebaseUser)
+            val role = if (isManager) UserRole.MANAGER else UserRole.WORKER
+            val displayName = (firebaseUser.displayName?.takeIf { it.isNotBlank() }
+                ?: if (isManager) "خضير" else firebaseUser.email?.substringBefore("@") ?: "موظف")
+                .take(100)
+            val email = firebaseUser.email?.take(150)
 
-        val valid = PasswordHasher.verifyPassword(password, user.passwordHash, user.passwordSalt) ||
-            PasswordHasher.verifyPassword(passwordRaw, user.passwordHash, user.passwordSalt)
-        if (!valid) {
-            return RepoResult.Error("اسم المستخدم أو كلمة السر غير صحيحة")
+            val docRef = firestore.collection("users").document(uid)
+            val existingSnap = try {
+                docRef.get().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.GET, docRef.path)
+                null
+            }
+
+            if (existingSnap == null || !existingSnap.exists()) {
+                val profilePayload = buildMap<String, Any> {
+                    put("ownerUid", uid)
+                    put("displayName", displayName)
+                    if (!email.isNullOrBlank()) put("email", email)
+                    put("role", role.name)
+                    if (!isManager) put("assignedYardId", 1L)
+                    put("createdAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                try {
+                    docRef.set(profilePayload).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FirebaseService.handleFirestoreError(e, OperationType.CREATE, docRef.path)
+                }
+            }
+
+            ensureSeeded(firebaseUser)
+
+            val localUser = if (isManager) {
+                userDao.findByUsernameOrPhone("خضير") ?: run {
+                    val hashed = PasswordHasher.hashPassword(DEFAULT_INITIAL_PASSWORD)
+                    val newUser = UserEntity(
+                        fullName = displayName,
+                        username = displayName,
+                        phone = email ?: uid.take(12),
+                        passwordHash = hashed.hash,
+                        passwordSalt = hashed.salt,
+                        role = UserRole.MANAGER.name,
+                        assignedYardId = null,
+                    )
+                    val id = userDao.insertUser(newUser)
+                    newUser.copy(id = id)
+                }
+            } else {
+                val key = (email ?: uid).take(50)
+                userDao.findByUsernameOrPhone(key) ?: userDao.findByUsernameOrPhone(displayName) ?: run {
+                    val firstYardId = yardDao.getAllYards().firstOrNull()?.id ?: 1L
+                    val hashed = PasswordHasher.hashPassword(DEFAULT_INITIAL_PASSWORD)
+                    val newUser = UserEntity(
+                        fullName = displayName,
+                        username = key,
+                        phone = key,
+                        passwordHash = hashed.hash,
+                        passwordSalt = hashed.salt,
+                        role = UserRole.WORKER.name,
+                        assignedYardId = firstYardId,
+                    )
+                    val id = userDao.insertUser(newUser)
+                    newUser.copy(id = id)
+                }
+            }
+
+            sessionDao.saveSession(SessionEntity(loggedInUserId = localUser.id))
+            startListening(firebaseUser)
+            RepoResult.Success(localUser)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.WRITE, "users/${auth.currentUser?.uid}")
+            RepoResult.Error("تعذر تجهيز حساب المستخدم")
         }
-        sessionDao.saveSession(SessionEntity(loggedInUserId = user.id))
-        return RepoResult.Success(user)
     }
 
-    suspend fun logout() {
+    suspend fun clearLocalSession() {
+        stopListening()
         sessionDao.clearSession()
-    }
-
-    suspend fun getLoggedInUser(): UserEntity? {
-        val session = sessionDao.getSession() ?: return null
-        return userDao.getUserById(session.loggedInUserId)
     }
 
     suspend fun recordExpense(
@@ -160,22 +418,26 @@ class YardExpenseRepository(private val database: AppDatabase) {
         amountIqd: Long,
         noteRaw: String,
     ): RepoResult<Long> {
-        if (amountIqd < 1L) {
+        if (amountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
+        }
 
-        // Enforce role boundary: workers may only record expenses for their assigned yard
         val targetYardId = if (actor.isManager) {
             selectedYardId
         } else {
-            actor.assignedYardId
-                ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            actor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
 
         val yard = yardDao.getYardById(targetYardId)
+            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
             ?: return RepoResult.Error("الساحة المحددة غير موجودة")
 
-        val note = noteRaw.trim()
+        val note = noteRaw.trim().take(500)
         val now = System.currentTimeMillis()
 
         val expenseId = database.withTransaction {
@@ -188,28 +450,67 @@ class YardExpenseRepository(private val database: AppDatabase) {
                     category = category.name,
                     amountIqd = amountIqd,
                     note = note,
+                    isAudited = false,
+                    auditedByName = null,
+                    auditedAt = null,
                     createdAt = now,
                     updatedAt = now,
                 ),
             )
-            // Instant manager notification whenever amount >= 1 IQD
-            if (amountIqd >= 1L) {
-                notificationDao.insertNotification(
-                    NotificationEntity(
-                        yardId = yard.id,
-                        yardName = yard.name,
-                        userName = actor.fullName,
-                        category = category.name,
-                        amountIqd = amountIqd,
-                        note = note,
-                        isRead = false,
-                        createdAt = now,
-                    ),
-                )
-            }
+            notificationDao.insertNotification(
+                NotificationEntity(
+                    yardId = yard.id,
+                    yardName = yard.name,
+                    userName = actor.fullName,
+                    category = category.name,
+                    amountIqd = amountIqd,
+                    note = note,
+                    isRead = false,
+                    createdAt = now,
+                ),
+            )
             id
         }
-        return RepoResult.Success(expenseId)
+
+        val docPath = "expenses/$expenseId"
+        return try {
+            val expenseMap = mapOf<String, Any>(
+                "ownerUid" to uid,
+                "numericId" to expenseId,
+                "yardId" to yard.id,
+                "userId" to actor.id,
+                "yardNameSnapshot" to yard.name.take(100),
+                "userNameSnapshot" to actor.fullName.take(100),
+                "category" to category.name,
+                "amountIqd" to amountIqd,
+                "note" to note,
+                "audited" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            firestore.collection("expenses").document(expenseId.toString()).set(expenseMap).await()
+
+            val notifMap = mapOf<String, Any>(
+                "ownerUid" to uid,
+                "numericId" to expenseId,
+                "yardId" to yard.id,
+                "yardName" to yard.name.take(100),
+                "userName" to actor.fullName.take(100),
+                "category" to category.name,
+                "amountIqd" to amountIqd,
+                "note" to note,
+                "read" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            firestore.collection("notifications").document(expenseId.toString()).set(notifMap).await()
+            RepoResult.Success(expenseId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.CREATE, docPath)
+            RepoResult.Error("تم الحفظ محلياً وتعذرت المزامنة حالياً")
+        }
     }
 
     suspend fun updateExpense(
@@ -219,18 +520,24 @@ class YardExpenseRepository(private val database: AppDatabase) {
         newAmountIqd: Long,
         newNoteRaw: String,
     ): RepoResult<Unit> {
-        if (newAmountIqd < 1L) {
+        if (newAmountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
-        val existing = expenseDao.getExpenseById(expenseId)
-            ?: return RepoResult.Error("المصروف غير موجود")
-
-        // Workers may only edit their own expenses belonging to their assigned yard
-        if (!actor.isManager && (existing.userId != actor.id || existing.yardId != actor.assignedYardId)) {
-            return RepoResult.Error("لا يمكنك تعديل مصروف يخص موظفاً آخر أو ساحة أخرى")
+        try {
+            requireUserId()
+        } catch (e: Exception) {
+            return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
         }
 
-        val cleanNote = newNoteRaw.trim()
+        val existing = expenseDao.getExpenseById(expenseId)
+            ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
+            ?: return RepoResult.Error("المصروف غير موجود")
+
+        if (!actor.isManager && (existing.userId != actor.id || existing.userNameSnapshot != actor.fullName)) {
+            return RepoResult.Error("لا يمكنك تعديل مصروف يخص موظفاً آخر")
+        }
+
+        val cleanNote = newNoteRaw.trim().take(500)
         val now = System.currentTimeMillis()
         database.withTransaction {
             expenseDao.updateExpense(
@@ -241,17 +548,14 @@ class YardExpenseRepository(private val database: AppDatabase) {
                     updatedAt = now,
                 ),
             )
-            // Keep the manager informed when a worker modifies an expense or its amount
             if (!actor.isManager) {
                 val editDetails = buildString {
                     append("تعديل مصروف")
                     if (existing.amountIqd != newAmountIqd) {
                         append(" (من ${FormatUtils.formatNumber(existing.amountIqd)} إلى ${FormatUtils.formatNumber(newAmountIqd)} د.ع)")
                     }
-                    if (cleanNote.isNotBlank()) {
-                        append(" • $cleanNote")
-                    }
-                }
+                    if (cleanNote.isNotBlank()) append(" • $cleanNote")
+                }.take(500)
                 notificationDao.insertNotification(
                     NotificationEntity(
                         yardId = existing.yardId,
@@ -266,15 +570,41 @@ class YardExpenseRepository(private val database: AppDatabase) {
                 )
             }
         }
-        return RepoResult.Success(Unit)
+
+        val docPath = "expenses/$expenseId"
+        return try {
+            val updates = mapOf<String, Any>(
+                "category" to newCategory.name,
+                "amountIqd" to newAmountIqd,
+                "note" to cleanNote,
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            firestore.collection("expenses").document(expenseId.toString()).update(updates).await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
+            RepoResult.Error("تعذر تحديث المصروف على الخادم")
+        }
     }
 
     suspend fun deleteExpense(actor: UserEntity, expense: ExpenseEntity): RepoResult<Unit> {
         if (!actor.isManager) {
-            return RepoResult.Error("الحذف مسموح للمدير خضير فقط")
+            return RepoResult.Error("الحذف مسموح للمدير فقط")
         }
-        expenseDao.deleteExpense(expense)
-        return RepoResult.Success(Unit)
+        val docPath = "expenses/${expense.id}"
+        return try {
+            requireUserId()
+            expenseDao.deleteExpense(expense)
+            firestore.collection("expenses").document(expense.id.toString()).delete().await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.DELETE, docPath)
+            RepoResult.Error("تعذر حذف المصروف من الخادم")
+        }
     }
 
     suspend fun setExpenseAudit(
@@ -285,16 +615,37 @@ class YardExpenseRepository(private val database: AppDatabase) {
         if (!actor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
-        val existing = expenseDao.getExpenseById(expenseId)
-            ?: return RepoResult.Error("المصروف غير موجود")
         val now = System.currentTimeMillis()
+        val auditorName = if (audited) actor.fullName.take(100) else null
         expenseDao.setAuditStatus(
-            id = existing.id,
+            id = expenseId,
             audited = audited,
-            auditorName = if (audited) actor.fullName else null,
+            auditorName = auditorName,
             auditedAt = if (audited) now else null,
         )
-        return RepoResult.Success(Unit)
+
+        val docPath = "expenses/$expenseId"
+        return try {
+            requireUserId()
+            val updates = buildMap<String, Any> {
+                put("audited", audited)
+                if (audited && auditorName != null) {
+                    put("auditedByName", auditorName)
+                    put("auditedAt", FieldValue.serverTimestamp())
+                } else {
+                    put("auditedByName", FieldValue.delete())
+                    put("auditedAt", FieldValue.delete())
+                }
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            firestore.collection("expenses").document(expenseId.toString()).update(updates).await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
+            RepoResult.Error("تعذر تحديث حالة التدقيق")
+        }
     }
 
     suspend fun recordReceivedAmount(
@@ -304,19 +655,25 @@ class YardExpenseRepository(private val database: AppDatabase) {
         amountIqd: Long,
         noteRaw: String,
     ): RepoResult<Long> {
-        if (amountIqd < 1L) {
+        if (amountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
+        val uid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
+        }
+
         val targetYardId = if (actor.isManager) {
             selectedYardId
         } else {
-            actor.assignedYardId
-                ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            actor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
         val yard = yardDao.getYardById(targetYardId)
+            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
             ?: return RepoResult.Error("الساحة المحددة غير موجودة")
 
-        val note = noteRaw.trim()
+        val note = noteRaw.trim().take(500)
         val now = System.currentTimeMillis()
         val insertedId = database.withTransaction {
             val id = receivedAmountDao.insertReceivedAmount(
@@ -338,7 +695,7 @@ class YardExpenseRepository(private val database: AppDatabase) {
                 val summaryNote = buildString {
                     append("مبلغ مستلم من ${source.arabicLabel}")
                     if (note.isNotBlank()) append(" • $note")
-                }
+                }.take(500)
                 notificationDao.insertNotification(
                     NotificationEntity(
                         yardId = yard.id,
@@ -354,7 +711,31 @@ class YardExpenseRepository(private val database: AppDatabase) {
             }
             id
         }
-        return RepoResult.Success(insertedId)
+
+        val docPath = "received_amounts/$insertedId"
+        return try {
+            val map = mapOf<String, Any>(
+                "ownerUid" to uid,
+                "numericId" to insertedId,
+                "yardId" to yard.id,
+                "userId" to actor.id,
+                "yardNameSnapshot" to yard.name.take(100),
+                "userNameSnapshot" to actor.fullName.take(100),
+                "source" to source.name,
+                "amountIqd" to amountIqd,
+                "note" to note,
+                "audited" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
+            firestore.collection("received_amounts").document(insertedId.toString()).set(map).await()
+            RepoResult.Success(insertedId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.CREATE, docPath)
+            RepoResult.Error("تم الحفظ محلياً وتعذرت المزامنة حالياً")
+        }
     }
 
     suspend fun setReceivedAmountAudit(
@@ -365,16 +746,37 @@ class YardExpenseRepository(private val database: AppDatabase) {
         if (!actor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
-        val existing = receivedAmountDao.getReceivedAmountById(receivedId)
-            ?: return RepoResult.Error("السجل غير موجود")
         val now = System.currentTimeMillis()
+        val auditorName = if (audited) actor.fullName.take(100) else null
         receivedAmountDao.setReceivedAuditStatus(
-            id = existing.id,
+            id = receivedId,
             audited = audited,
-            auditorName = if (audited) actor.fullName else null,
+            auditorName = auditorName,
             auditedAt = if (audited) now else null,
         )
-        return RepoResult.Success(Unit)
+
+        val docPath = "received_amounts/$receivedId"
+        return try {
+            requireUserId()
+            val updates = buildMap<String, Any> {
+                put("audited", audited)
+                if (audited && auditorName != null) {
+                    put("auditedByName", auditorName)
+                    put("auditedAt", FieldValue.serverTimestamp())
+                } else {
+                    put("auditedByName", FieldValue.delete())
+                    put("auditedAt", FieldValue.delete())
+                }
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            firestore.collection("received_amounts").document(receivedId.toString()).update(updates).await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
+            RepoResult.Error("تعذر تحديث تدقيق المبلغ المستلم")
+        }
     }
 
     suspend fun deleteReceivedAmount(
@@ -382,32 +784,98 @@ class YardExpenseRepository(private val database: AppDatabase) {
         entity: ReceivedAmountEntity,
     ): RepoResult<Unit> {
         if (!actor.isManager) {
-            return RepoResult.Error("الحذف مسموح للمدير خضير فقط")
+            return RepoResult.Error("الحذف مسموح للمدير فقط")
         }
-        receivedAmountDao.deleteReceivedAmount(entity)
-        return RepoResult.Success(Unit)
+        val docPath = "received_amounts/${entity.id}"
+        return try {
+            requireUserId()
+            receivedAmountDao.deleteReceivedAmount(entity)
+            firestore.collection("received_amounts").document(entity.id.toString()).delete().await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.DELETE, docPath)
+            RepoResult.Error("تعذر حذف السجل من الخادم")
+        }
     }
 
     suspend fun markNotificationRead(id: Long) {
         notificationDao.markAsRead(id)
+        try {
+            requireUserId()
+            firestore.collection("notifications").document(id.toString()).update(
+                mapOf(
+                    "read" to true,
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications/$id")
+        }
     }
 
     suspend fun markAllNotificationsRead() {
         notificationDao.markAllAsRead()
+        try {
+            val uid = requireUserId()
+            val query = if (FirebaseService.isBootstrappedManager(auth.currentUser)) {
+                firestore.collection("notifications").whereEqualTo("read", false)
+            } else {
+                firestore.collection("notifications")
+                    .whereEqualTo("ownerUid", uid)
+                    .whereEqualTo("read", false)
+            }
+            val unread = query.get().await()
+            for (doc in unread.documents) {
+                doc.reference.update(
+                    mapOf(
+                        "read" to true,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                ).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications")
+        }
     }
 
     suspend fun addYard(actor: UserEntity, yardNameRaw: String): RepoResult<Long> {
         if (!actor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
-        val name = yardNameRaw.trim()
+        val name = yardNameRaw.trim().take(100)
         if (name.length < 2) {
             return RepoResult.Error("يرجى إدخال اسم ساحة صحيح")
         }
-        if (yardDao.getYardByName(name) != null) {
+        if (yardDao.getYardByName(name) != null || _yardsFlow.value.any { it.name == name }) {
             return RepoResult.Error("توجد ساحة بهذا الاسم مسبقاً")
         }
-        return RepoResult.Success(yardDao.insertYard(YardEntity(name = name)))
+        val now = System.currentTimeMillis()
+        val newId = yardDao.insertYard(YardEntity(name = name, createdAt = now))
+        val docPath = "yards/$newId"
+        return try {
+            val uid = requireUserId()
+            firestore.collection("yards").document(newId.toString()).set(
+                mapOf(
+                    "ownerUid" to uid,
+                    "numericId" to newId,
+                    "name" to name,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            ).await()
+            RepoResult.Success(newId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.CREATE, docPath)
+            RepoResult.Error("تمت إضافة الساحة محلياً وتعذرت المزامنة")
+        }
     }
 
     suspend fun deleteYard(actor: UserEntity, yard: YardEntity): RepoResult<Unit> {
@@ -418,12 +886,21 @@ class YardExpenseRepository(private val database: AppDatabase) {
         if (allYards.size <= 1) {
             return RepoResult.Error("يجب إبقاء ساحة واحدة على الأقل في التطبيق")
         }
-        database.withTransaction {
-            userDao.unassignWorkersFromYard(yard.id)
-            // Keep historical expenses & notifications permanently preserved with their name snapshots
-            yardDao.deleteYard(yard)
+        val docPath = "yards/${yard.id}"
+        return try {
+            requireUserId()
+            database.withTransaction {
+                userDao.unassignWorkersFromYard(yard.id)
+                yardDao.deleteYard(yard)
+            }
+            firestore.collection("yards").document(yard.id.toString()).delete().await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.DELETE, docPath)
+            RepoResult.Error("تعذر حذف الساحة من الخادم")
         }
-        return RepoResult.Success(Unit)
     }
 
     suspend fun addWorker(
@@ -449,6 +926,7 @@ class YardExpenseRepository(private val database: AppDatabase) {
             return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
         }
         val yard = yardDao.getYardById(assignedYardId)
+            ?: _yardsFlow.value.firstOrNull { it.id == assignedYardId }
             ?: return RepoResult.Error("الساحة المختارة غير موجودة")
 
         if (userDao.findByUsernameOrPhone(fullName) != null ||
@@ -537,5 +1015,6 @@ class YardExpenseRepository(private val database: AppDatabase) {
 
     companion object {
         const val DEFAULT_INITIAL_PASSWORD = "1234"
+        private const val MAX_AMOUNT_IQD = 1_000_000_000_000L
     }
 }

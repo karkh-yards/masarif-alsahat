@@ -1,9 +1,7 @@
 package com.example.ui
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.local.AppDatabase
 import com.example.data.local.AuditFilter
 import com.example.data.local.DateFilter
 import com.example.data.local.ExpenseCategory
@@ -16,6 +14,7 @@ import com.example.data.local.YardEntity
 import com.example.data.repository.RepoResult
 import com.example.data.repository.YardExpenseRepository
 import com.example.util.FormatUtils
+import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -125,7 +124,10 @@ data class YardExpensesUiState(
                 allExpenses
             } else {
                 // Worker strictly sees ONLY their own recorded expenses
-                allExpenses.filter { it.userId == user.id }
+                allExpenses.filter {
+                    it.userId == user.id ||
+                        it.userNameSnapshot.trim().equals(user.fullName.trim(), ignoreCase = true)
+                }
             }
         }
 
@@ -156,7 +158,10 @@ data class YardExpensesUiState(
                 allReceivedAmounts
             } else {
                 // Worker strictly sees ONLY their own recorded received amounts
-                allReceivedAmounts.filter { it.userId == user.id }
+                allReceivedAmounts.filter {
+                    it.userId == user.id ||
+                        it.userNameSnapshot.trim().equals(user.fullName.trim(), ignoreCase = true)
+                }
             }
         }
 
@@ -421,9 +426,10 @@ private data class DataBundle(
     val unreadCount: Int,
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-
-    private val repository = YardExpenseRepository(AppDatabase.getInstance(application))
+class MainViewModel(
+    private val repository: YardExpenseRepository,
+    private val firebaseUser: FirebaseUser,
+) : ViewModel() {
 
     private val transientState = MutableStateFlow(LocalTransientState())
 
@@ -512,9 +518,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            repository.ensureSeeded()
-            transientState.value = transientState.value.copy(isReady = true)
+            when (val result = repository.syncGoogleUserSession(firebaseUser)) {
+                is RepoResult.Success -> {
+                    transientState.value = transientState.value.copy(
+                        isReady = true,
+                        selectedHomeYardId = result.value.assignedYardId,
+                    )
+                }
+
+                is RepoResult.Error -> {
+                    repository.ensureSeeded(firebaseUser)
+                    transientState.value = transientState.value.copy(
+                        isReady = true,
+                        loginError = result.message,
+                    )
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
         }
+    }
+
+    override fun onCleared() {
+        repository.stopListening()
+        super.onCleared()
     }
 
     fun toggleTheme() {
@@ -584,34 +610,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun login(usernameOrPhone: String, password: String) {
-        if (transientState.value.isBusy) return
-        viewModelScope.launch {
-            transientState.value = transientState.value.copy(isBusy = true, loginError = null)
-            when (val result = repository.login(usernameOrPhone, password)) {
-                is RepoResult.Success -> {
-                    transientState.value = LocalTransientState(
-                        isReady = true,
-                        currentScreen = AppScreen.HOME,
-                        selectedHomeYardId = result.value.assignedYardId,
-                    )
-                    _events.tryEmit(UiEvent.ShowMessage("أهلاً بك ${result.value.fullName}"))
-                }
-
-                is RepoResult.Error -> {
-                    transientState.value = transientState.value.copy(
-                        isBusy = false,
-                        loginError = result.message,
-                    )
-                }
-            }
-        }
+    suspend fun prepareLogout() {
+        repository.clearLocalSession()
+        transientState.value = LocalTransientState(isReady = true)
     }
 
     fun logout() {
         viewModelScope.launch {
-            repository.logout()
-            transientState.value = LocalTransientState(isReady = true)
+            prepareLogout()
         }
     }
 

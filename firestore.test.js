@@ -1,0 +1,238 @@
+const {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+} = require("@firebase/rules-unit-testing");
+const { test, before, after, beforeEach } = require("node:test");
+const fs = require("node:fs");
+
+let testEnv;
+const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const DATABASE_ID = "ai-studio-android-da9a7a98-7baa-44a6-a26c-542bfd9a5a6e";
+const MANAGER_UID = "manager_uid_1";
+const MANAGER_EMAIL = "kgccjxgvuyh@gmail.com";
+const WORKER_A_UID = "worker_a_123";
+const WORKER_B_UID = "worker_b_456";
+
+const [emulatorHost, emulatorPortStr] = (
+  process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085"
+).split(":");
+const emulatorPort = parseInt(emulatorPortStr, 10);
+
+function managerContext() {
+  return testEnv.authenticatedContext(MANAGER_UID, {
+    email: MANAGER_EMAIL,
+    email_verified: true,
+  });
+}
+
+function spoofedManagerContext() {
+  return testEnv.authenticatedContext(WORKER_A_UID, {
+    email: MANAGER_EMAIL,
+    email_verified: false,
+  });
+}
+
+before(async () => {
+  const rules = fs.readFileSync("./firestore.rules", "utf8");
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: emulatorHost,
+      port: emulatorPort,
+    },
+  });
+});
+
+after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+beforeEach(async () => {
+  if (testEnv) {
+    await testEnv.clearFirestore();
+  }
+});
+
+test("Unauthenticated users cannot read or write any collection", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+  await assertFails(unauthDb.collection("expenses").get());
+  await assertFails(
+    unauthDb.collection("expenses").doc("exp_1").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 1,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "أبو حيدر",
+      category: "FOOD",
+      amountIqd: 5000,
+      note: "غداء",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Worker can create and edit own expense, cannot tamper with audit or read others", async () => {
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const workerBDb = testEnv.authenticatedContext(WORKER_B_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    workerADb.collection("expenses").doc("exp_a1").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 101,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "أبو حيدر",
+      category: "BENZINE",
+      amountIqd: 25000,
+      note: "وقود",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Scoped query matches Kotlin repository
+  await assertSucceeds(
+    workerADb.collection("expenses").where("ownerUid", "==", WORKER_A_UID).get()
+  );
+
+  // Unfiltered query denied for worker
+  await assertFails(workerADb.collection("expenses").get());
+
+  // Cross-user read & write denied
+  await assertFails(workerBDb.collection("expenses").doc("exp_a1").get());
+  await assertFails(
+    workerBDb.collection("expenses").doc("exp_a1").update({
+      note: "hijacked",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Worker can update own mutable fields
+  await assertSucceeds(
+    workerADb.collection("expenses").doc("exp_a1").update({
+      amountIqd: 30000,
+      note: "وقود معدل",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Worker cannot self-audit
+  await assertFails(
+    workerADb.collection("expenses").doc("exp_a1").update({
+      audited: true,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Worker cannot delete
+  await assertFails(workerADb.collection("expenses").doc("exp_a1").delete());
+});
+
+test("Verified manager can list, audit, and delete all expenses; unverified email spoof denied", async () => {
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const spoofDb = spoofedManagerContext().firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    workerADb.collection("expenses").doc("exp_a2").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 102,
+      yardId: 2,
+      userId: 3,
+      yardNameSnapshot: "ساحة الداخلي",
+      userNameSnapshot: "كاظم",
+      category: "REPAIR",
+      amountIqd: 50000,
+      note: "تصليح",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Spoofed unverified email cannot list or audit
+  await assertFails(spoofDb.collection("expenses").get());
+  await assertFails(
+    spoofDb.collection("expenses").doc("exp_a2").update({
+      audited: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Verified manager can list, audit, and delete
+  await assertSucceeds(managerDb.collection("expenses").get());
+  await assertSucceeds(
+    managerDb.collection("expenses").doc("exp_a2").update({
+      audited: true,
+      auditedByName: "خضير",
+      auditedAt: new Date(Date.now() - 400),
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertSucceeds(managerDb.collection("expenses").doc("exp_a2").delete());
+});
+
+test("Rejects shadow fields, future timestamps, and role escalation", async () => {
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+
+  // Shadow extra field rejected
+  await assertFails(
+    workerADb.collection("expenses").doc("exp_shadow").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 103,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "أبو حيدر",
+      category: "FOOD",
+      amountIqd: 1000,
+      note: "",
+      audited: false,
+      evilFlag: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Future timestamp rejected
+  await assertFails(
+    workerADb.collection("expenses").doc("exp_future").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 104,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "أبو حيدر",
+      category: "FOOD",
+      amountIqd: 1000,
+      note: "",
+      audited: false,
+      createdAt: new Date(Date.now() + 60000),
+      updatedAt: new Date(Date.now() + 60000),
+    })
+  );
+
+  // Self-assigned MANAGER role rejected
+  await assertFails(
+    workerADb.collection("users").doc(WORKER_A_UID).set({
+      ownerUid: WORKER_A_UID,
+      displayName: "Attacker",
+      role: "MANAGER",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});

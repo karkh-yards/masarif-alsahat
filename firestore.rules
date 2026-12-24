@@ -1,0 +1,296 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Pure-token manager check (safe in allow list without get()/exists() cost).
+    // Strictly requires email_verified == true to prevent email spoofing attacks.
+    function isBootstrappedManager() {
+      return isSignedIn() &&
+        request.auth.token.email == 'kgccjxgvuyh@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidCategory(cat) {
+      return cat is string && cat in ['FOOD', 'REPAIR', 'BENZINE', 'GAS_OIL'];
+    }
+
+    function isValidReceivedSource(src) {
+      return src is string && src in ['EXCHANGE', 'MANAGER'];
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.role is string && data.role in ['MANAGER', 'WORKER'] &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 150)) &&
+        (!('assignedYardId' in data) || (data.assignedYardId is int && data.assignedYardId >= 1)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidYard(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidExpense(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.yardId is int && data.yardId >= 1 &&
+        data.userId is int && data.userId >= 1 &&
+        data.yardNameSnapshot is string && data.yardNameSnapshot.size() >= 1 && data.yardNameSnapshot.size() <= 100 &&
+        data.userNameSnapshot is string && data.userNameSnapshot.size() >= 1 && data.userNameSnapshot.size() <= 100 &&
+        isValidCategory(data.category) &&
+        data.amountIqd is int && data.amountIqd >= 1 && data.amountIqd <= 1000000000000 &&
+        data.note is string && data.note.size() <= 500 &&
+        data.audited is bool &&
+        (!('auditedByName' in data) || (data.auditedByName is string && data.auditedByName.size() <= 100)) &&
+        (!('auditedAt' in data) || isValidTimestamp(data.auditedAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidReceivedAmount(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.yardId is int && data.yardId >= 1 &&
+        data.userId is int && data.userId >= 1 &&
+        data.yardNameSnapshot is string && data.yardNameSnapshot.size() >= 1 && data.yardNameSnapshot.size() <= 100 &&
+        data.userNameSnapshot is string && data.userNameSnapshot.size() >= 1 && data.userNameSnapshot.size() <= 100 &&
+        isValidReceivedSource(data.source) &&
+        data.amountIqd is int && data.amountIqd >= 1 && data.amountIqd <= 1000000000000 &&
+        data.note is string && data.note.size() <= 500 &&
+        data.audited is bool &&
+        (!('auditedByName' in data) || (data.auditedByName is string && data.auditedByName.size() <= 100)) &&
+        (!('auditedAt' in data) || isValidTimestamp(data.auditedAt)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidNotification(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.yardId is int && data.yardId >= 1 &&
+        data.yardName is string && data.yardName.size() >= 1 && data.yardName.size() <= 100 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        isValidCategory(data.category) &&
+        data.amountIqd is int && data.amountIqd >= 1 && data.amountIqd <= 1000000000000 &&
+        data.note is string && data.note.size() <= 500 &&
+        data.read is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    // User Profiles (PII restricted strictly to owner or bootstrapped manager)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) &&
+        (request.auth.uid == userId || isBootstrappedManager());
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        request.auth.uid == userId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll(['ownerUid', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'displayName', 'email', 'role', 'assignedYardId', 'phone', 'createdAt', 'updatedAt']) &&
+        (incoming().role == 'WORKER' || (incoming().role == 'MANAGER' && isBootstrappedManager()));
+
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            isBootstrappedManager() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'role', 'assignedYardId', 'phone', 'updatedAt'])
+          ) ||
+          (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phone', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isBootstrappedManager();
+    }
+
+    // Yards (isolated by ownerUid or bootstrapped manager)
+    match /yards/{yardId} {
+      allow get: if isSignedIn() && isValidId(yardId) &&
+        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+
+      allow create: if isSignedIn() && isValidId(yardId) &&
+        isValidYard(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll(['ownerUid', 'numericId', 'name', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'numericId', 'name', 'createdAt', 'updatedAt']) &&
+        isBootstrappedManager();
+
+      allow update: if isSignedIn() && isValidId(yardId) &&
+        isValidYard(incoming()) &&
+        isBootstrappedManager() &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().numericId == existing().numericId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(yardId) && isBootstrappedManager();
+    }
+
+    // Expenses (owner sees/creates/edits own; manager sees/audits/deletes all)
+    match /expenses/{expenseId} {
+      allow get: if isSignedIn() && isValidId(expenseId) &&
+        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+
+      allow create: if isSignedIn() && isValidId(expenseId) &&
+        isValidExpense(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().audited == false &&
+        incoming().keys().hasAll([
+          'ownerUid', 'numericId', 'yardId', 'userId',
+          'yardNameSnapshot', 'userNameSnapshot', 'category',
+          'amountIqd', 'note', 'audited', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerUid', 'numericId', 'yardId', 'userId',
+          'yardNameSnapshot', 'userNameSnapshot', 'category',
+          'amountIqd', 'note', 'audited', 'auditedByName', 'auditedAt',
+          'createdAt', 'updatedAt'
+        ]);
+
+      allow update: if isSignedIn() && isValidId(expenseId) &&
+        isValidExpense(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().numericId == existing().numericId &&
+        incoming().yardId == existing().yardId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            isBootstrappedManager() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'category', 'amountIqd', 'note', 'audited', 'auditedByName', 'auditedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().audited == existing().audited &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'category', 'amountIqd', 'note', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn() && isValidId(expenseId) && isBootstrappedManager();
+    }
+
+    // Received Amounts (owner sees/creates own; manager sees/audits/deletes all)
+    match /received_amounts/{receivedId} {
+      allow get: if isSignedIn() && isValidId(receivedId) &&
+        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+
+      allow create: if isSignedIn() && isValidId(receivedId) &&
+        isValidReceivedAmount(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().audited == false &&
+        incoming().keys().hasAll([
+          'ownerUid', 'numericId', 'yardId', 'userId',
+          'yardNameSnapshot', 'userNameSnapshot', 'source',
+          'amountIqd', 'note', 'audited', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerUid', 'numericId', 'yardId', 'userId',
+          'yardNameSnapshot', 'userNameSnapshot', 'source',
+          'amountIqd', 'note', 'audited', 'auditedByName', 'auditedAt',
+          'createdAt', 'updatedAt'
+        ]);
+
+      allow update: if isSignedIn() && isValidId(receivedId) &&
+        isValidReceivedAmount(incoming()) &&
+        isBootstrappedManager() &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().numericId == existing().numericId &&
+        incoming().yardId == existing().yardId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'audited', 'auditedByName', 'auditedAt', 'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() && isValidId(receivedId) && isBootstrappedManager();
+    }
+
+    // Notifications (owner creates for own actions; manager reads/marks read/deletes)
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) &&
+        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
+      allow list: if isSignedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+
+      allow create: if isSignedIn() && isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().read == false &&
+        incoming().keys().hasAll([
+          'ownerUid', 'numericId', 'yardId', 'yardName',
+          'userName', 'category', 'amountIqd', 'note',
+          'read', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerUid', 'numericId', 'yardId', 'yardName',
+          'userName', 'category', 'amountIqd', 'note',
+          'read', 'createdAt', 'updatedAt'
+        ]);
+
+      allow update: if isSignedIn() && isValidId(notificationId) &&
+        isValidNotification(incoming()) &&
+        isBootstrappedManager() &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(notificationId) && isBootstrappedManager();
+    }
+  }
+}

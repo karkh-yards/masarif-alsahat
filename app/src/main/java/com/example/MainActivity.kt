@@ -23,14 +23,27 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.firebase.FirebaseService
+import com.example.data.firebase.authStateFlow
+import com.example.data.firebase.signOutGoogle
+import com.example.data.local.AppDatabase
+import com.example.data.repository.YardExpenseRepository
 import com.example.ui.AppScreen
 import com.example.ui.MainViewModel
 import com.example.ui.UiEvent
@@ -43,20 +56,31 @@ import com.example.ui.screens.NotificationsScreen
 import com.example.ui.screens.ReceivedAmountsScreen
 import com.example.ui.screens.UnifiedYardExpensesScreen
 import com.example.ui.theme.YardExpensesTheme
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val startupError = runCatching {
+            val app = FirebaseService.ensureInitialized(this)
+            if (app == null) FirebaseService.getLastInitError() else null
+        }.getOrElse { t ->
+            "تعذر تهيئة Firebase: ${t.localizedMessage ?: t.javaClass.simpleName}"
+        }
+        runCatching { enableEdgeToEdge() }
         setContent {
-            val viewModel: MainViewModel = viewModel()
-            val darkTheme by viewModel.darkTheme.collectAsStateWithLifecycle()
+            var darkTheme by remember { mutableStateOf(false) }
 
             YardExpensesTheme(darkTheme = darkTheme) {
-                YardExpensesApp(
-                    viewModel = viewModel,
+                AuthGatedRoot(
+                    startupError = startupError,
                     darkTheme = darkTheme,
+                    onToggleTheme = { darkTheme = !darkTheme },
                 )
             }
         }
@@ -64,15 +88,138 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun YardExpensesApp(
-    viewModel: MainViewModel,
+private fun AuthGatedRoot(
+    startupError: String?,
     darkTheme: Boolean,
+    onToggleTheme: () -> Unit,
 ) {
+    val context = LocalContext.current
+    var retryCount by remember { mutableIntStateOf(0) }
+    var runtimeError by remember(retryCount) { mutableStateOf<String?>(null) }
+
+    val authResult = remember(context, retryCount) {
+        runCatching {
+            val auth = FirebaseService.getAuthOrNull(context)
+            val err = if (auth == null) {
+                FirebaseService.getLastInitError()
+                    ?: startupError
+                    ?: "تعذر الاتصال بخدمة Firebase حالياً. تأكد من الاتصال بالإنترنت وإعدادات المشروع."
+            } else {
+                null
+            }
+            auth to err
+        }.getOrElse { t ->
+            null to "تعذر تشغيل خدمة المصادقة: ${t.localizedMessage ?: t.javaClass.simpleName}"
+        }
+    }
+
+    val auth = authResult.first
+    val initError = runtimeError ?: authResult.second
+
+    if (auth == null) {
+        LoginScreen(
+            initialErrorMessage = initError,
+            onRetryConnection = {
+                runtimeError = null
+                retryCount++
+            },
+        )
+        return
+    }
+
+    val authUserFlow = remember(auth) {
+        auth.authStateFlow().catch { t ->
+            runtimeError = "تعذر الاتصال بخدمة المصادقة: ${t.localizedMessage ?: t.javaClass.simpleName}"
+            emit(null)
+        }
+    }
+    val initialUser = remember(auth) {
+        runCatching { auth.currentUser }.getOrNull()
+    }
+    val currentUser by authUserFlow.collectAsStateWithLifecycle(initialValue = initialUser)
+    val user = currentUser
+
+    if (user == null) {
+        LoginScreen(
+            initialErrorMessage = initError,
+            onRetryConnection = if (initError != null) {
+                {
+                    runtimeError = null
+                    retryCount++
+                }
+            } else {
+                null
+            },
+        )
+    } else {
+        key(user.uid) {
+            AuthenticatedYardExpensesApp(
+                firebaseUser = user,
+                firebaseAuth = auth,
+                darkTheme = darkTheme,
+                onToggleTheme = onToggleTheme,
+                onFatalInitError = { msg ->
+                    runtimeError = msg
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuthenticatedYardExpensesApp(
+    firebaseUser: FirebaseUser,
+    firebaseAuth: FirebaseAuth,
+    darkTheme: Boolean,
+    onToggleTheme: () -> Unit,
+    onFatalInitError: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
+
+    var dbRetry by remember { mutableIntStateOf(0) }
+    val dbResult = remember(context, dbRetry) {
+        runCatching { FirebaseService.getFirestoreOrNull(context) }.getOrNull()
+    }
+    if (dbResult == null) {
+        val errMsg = FirebaseService.getLastInitError()
+            ?: "تعذر الاتصال بقاعدة بيانات Firestore حالياً."
+        LoginScreen(
+            initialErrorMessage = errMsg,
+            onRetryConnection = {
+                dbRetry++
+                onFatalInitError(errMsg)
+            },
+        )
+        return
+    }
+
+    val firestore: FirebaseFirestore = dbResult
+    val viewModel: MainViewModel = viewModel(
+        key = firebaseUser.uid,
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
+                }
+                val repo = YardExpenseRepository(
+                    database = AppDatabase.getInstance(app),
+                    firestore = firestore,
+                    auth = firebaseAuth,
+                )
+                MainViewModel(repo, firebaseUser)
+            }
+        },
+    )
+
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var lastMessageIsError by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.events.collectLatest { event ->
             when (event) {
                 is UiEvent.ShowMessage -> {
@@ -86,12 +233,19 @@ private fun YardExpensesApp(
         }
     }
 
+    val handleLogout: () -> Unit = {
+        scope.launch {
+            viewModel.prepareLogout()
+            signOutGoogle(credentialManager, scope, firebaseAuth = firebaseAuth)
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        if (!uiState.isReady) {
+        if (!uiState.isReady || uiState.currentUser == null) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -99,37 +253,22 @@ private fun YardExpensesApp(
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             }
         } else {
-            val routeKey = if (uiState.currentUser == null) {
-                "LOGIN"
-            } else {
-                uiState.currentScreen.name
-            }
-
             AnimatedContent(
-                targetState = routeKey,
+                targetState = uiState.currentScreen.name,
                 transitionSpec = { fadeIn() togetherWith fadeOut() },
                 label = "screen_transition",
             ) { key ->
                 when (key) {
-                    "LOGIN" -> LoginScreen(
-                        yards = uiState.yards,
-                        workers = uiState.workers,
-                        isBusy = uiState.isBusy,
-                        errorMessage = uiState.loginError,
-                        onClearError = viewModel::clearLoginError,
-                        onLogin = viewModel::login,
-                    )
-
                     AppScreen.HOME.name -> HomeScreen(
                         uiState = uiState,
                         darkTheme = darkTheme,
-                        onToggleTheme = viewModel::toggleTheme,
+                        onToggleTheme = onToggleTheme,
                         onOpenLog = { viewModel.navigateTo(AppScreen.LOG) },
                         onOpenReceived = { viewModel.navigateTo(AppScreen.RECEIVED) },
                         onOpenUnifiedYards = { viewModel.navigateTo(AppScreen.UNIFIED_YARDS) },
                         onOpenNotifications = { viewModel.navigateTo(AppScreen.NOTIFICATIONS) },
                         onOpenManage = { viewModel.navigateTo(AppScreen.MANAGE) },
-                        onLogout = viewModel::logout,
+                        onLogout = handleLogout,
                         onSelectYard = viewModel::selectHomeYard,
                         onSelectCategory = viewModel::selectHomeCategory,
                         onOpenCategoryTable = viewModel::openCategoryTable,

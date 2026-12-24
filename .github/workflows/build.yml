@@ -14,21 +14,65 @@ jobs:
           java-version: '17'
       - name: Restore fixed debug keystore
         run: |
-          if [ ! -f debug.keystore.base64 ]; then
-            echo "::error::debug.keystore.base64 is missing. Make sure it is pushed to the repository."
-            exit 1
-          fi
-          base64 -d debug.keystore.base64 > debug.keystore
+          base64 -d <<'EOF' > debug.keystore
+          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
+          EOF
       - name: Print debug keystore SHA-1 fingerprint
         run: |
           echo "=== Fixed Debug Keystore Fingerprint ==="
           keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
-      - name: Verify google-services.json is present
+      - name: Write app/google-services.json
         run: |
-          if [ ! -f app/google-services.json ]; then
-            echo "::error::app/google-services.json is missing. Make sure it is pushed to the repository."
-            exit 1
-          fi
+          mkdir -p app
+          cat <<'EOF' > app/google-services.json
+          {
+            "project_info": {
+              "project_number": "496065335258",
+              "project_id": "gen-lang-client-0314656960",
+              "storage_bucket": "gen-lang-client-0314656960.firebasestorage.app"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:496065335258:android:4d758c3b405b32041efae3",
+                  "android_client_info": {
+                    "package_name": "com.aistudio.yardexpenses.kqmxvr"
+                  }
+                },
+                "oauth_client": [
+                  {
+                    "client_id": "496065335258-s6fm2vataud1ur4m93csq9iluui0pnrq.apps.googleusercontent.com",
+                    "client_type": 1,
+                    "android_info": {
+                      "package_name": "com.aistudio.yardexpenses.kqmxvr",
+                      "certificate_hash": "3e3f4f6e046db5756d1e24b1640c4436312e27b5"
+                    }
+                  },
+                  {
+                    "client_id": "496065335258-nnn61s7qsputgvrujtup1f6b2om1gkv8.apps.googleusercontent.com",
+                    "client_type": 3
+                  }
+                ],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyAjexAUzryL7z59w0opWYIW_pqypROyly0"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": [
+                      {
+                        "client_id": "496065335258-nnn61s7qsputgvrujtup1f6b2om1gkv8.apps.googleusercontent.com",
+                        "client_type": 3
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
       - name: Build debug APK
         run: |
           chmod +x ./gradlew

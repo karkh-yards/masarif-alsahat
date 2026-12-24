@@ -1,0 +1,157 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface YardDao {
+    @Query("SELECT * FROM yards ORDER BY id ASC")
+    fun observeAllYards(): Flow<List<YardEntity>>
+
+    @Query("SELECT * FROM yards ORDER BY id ASC")
+    suspend fun getAllYards(): List<YardEntity>
+
+    @Query("SELECT * FROM yards WHERE id = :id LIMIT 1")
+    suspend fun getYardById(id: Long): YardEntity?
+
+    @Query("SELECT * FROM yards WHERE name = :name LIMIT 1")
+    suspend fun getYardByName(name: String): YardEntity?
+
+    @Query("SELECT COUNT(*) FROM yards")
+    suspend fun countYards(): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertYard(yard: YardEntity): Long
+
+    @Delete
+    suspend fun deleteYard(yard: YardEntity)
+}
+
+@Dao
+interface UserDao {
+    @Query("SELECT * FROM users ORDER BY id ASC")
+    fun observeAllUsers(): Flow<List<UserEntity>>
+
+    @Query("SELECT * FROM users WHERE role = 'WORKER' ORDER BY id ASC")
+    fun observeWorkers(): Flow<List<UserEntity>>
+
+    @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
+    suspend fun getUserById(id: Long): UserEntity?
+
+    @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
+    fun observeUserById(id: Long): Flow<UserEntity?>
+
+    @Query("SELECT * FROM users WHERE username = :identifier OR phone = :identifier LIMIT 1")
+    suspend fun findByUsernameOrPhone(identifier: String): UserEntity?
+
+    @Query("SELECT COUNT(*) FROM users")
+    suspend fun countUsers(): Int
+
+    @Query("SELECT COUNT(*) FROM users WHERE assignedYardId = :yardId AND role = 'WORKER'")
+    suspend fun countWorkersInYard(yardId: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertUser(user: UserEntity): Long
+
+    @Update
+    suspend fun updateUser(user: UserEntity)
+
+    @Delete
+    suspend fun deleteUser(user: UserEntity)
+
+    @Query("UPDATE users SET assignedYardId = NULL WHERE assignedYardId = :yardId")
+    suspend fun unassignWorkersFromYard(yardId: Long)
+}
+
+@Dao
+interface ExpenseDao {
+    @Query("SELECT * FROM expenses ORDER BY createdAt DESC")
+    fun observeAllExpenses(): Flow<List<ExpenseEntity>>
+
+    @Query("SELECT * FROM expenses WHERE yardId = :yardId ORDER BY createdAt DESC")
+    fun observeExpensesForYard(yardId: Long): Flow<List<ExpenseEntity>>
+
+    @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
+    suspend fun getExpenseById(id: Long): ExpenseEntity?
+
+    @Query("SELECT COUNT(*) FROM expenses WHERE yardId = :yardId")
+    suspend fun countExpensesForYard(yardId: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertExpense(expense: ExpenseEntity): Long
+
+    @Update
+    suspend fun updateExpense(expense: ExpenseEntity)
+
+    @Delete
+    suspend fun deleteExpense(expense: ExpenseEntity)
+
+    @Query("DELETE FROM expenses WHERE yardId = :yardId")
+    suspend fun deleteExpensesForYard(yardId: Long)
+
+    @Query(
+        "UPDATE expenses SET isAudited = :audited, auditedByName = :auditorName, auditedAt = :auditedAt WHERE id = :id",
+    )
+    suspend fun setAuditStatus(id: Long, audited: Boolean, auditorName: String?, auditedAt: Long?)
+}
+
+@Dao
+interface ReceivedAmountDao {
+    @Query("SELECT * FROM received_amounts ORDER BY createdAt DESC")
+    fun observeAllReceivedAmounts(): Flow<List<ReceivedAmountEntity>>
+
+    @Query("SELECT * FROM received_amounts WHERE id = :id LIMIT 1")
+    suspend fun getReceivedAmountById(id: Long): ReceivedAmountEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertReceivedAmount(entity: ReceivedAmountEntity): Long
+
+    @Delete
+    suspend fun deleteReceivedAmount(entity: ReceivedAmountEntity)
+
+    @Query(
+        "UPDATE received_amounts SET isAudited = :audited, auditedByName = :auditorName, auditedAt = :auditedAt WHERE id = :id",
+    )
+    suspend fun setReceivedAuditStatus(id: Long, audited: Boolean, auditorName: String?, auditedAt: Long?)
+}
+
+@Dao
+interface NotificationDao {
+    @Query("SELECT * FROM notifications ORDER BY createdAt DESC")
+    fun observeAllNotifications(): Flow<List<NotificationEntity>>
+
+    @Query("SELECT COUNT(*) FROM notifications WHERE isRead = 0")
+    fun observeUnreadCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertNotification(notification: NotificationEntity): Long
+
+    @Query("UPDATE notifications SET isRead = 1 WHERE id = :id")
+    suspend fun markAsRead(id: Long)
+
+    @Query("UPDATE notifications SET isRead = 1 WHERE isRead = 0")
+    suspend fun markAllAsRead()
+
+    @Query("DELETE FROM notifications WHERE yardId = :yardId")
+    suspend fun deleteNotificationsForYard(yardId: Long)
+}
+
+@Dao
+interface SessionDao {
+    @Query("SELECT * FROM app_session WHERE id = 1 LIMIT 1")
+    fun observeSession(): Flow<SessionEntity?>
+
+    @Query("SELECT * FROM app_session WHERE id = 1 LIMIT 1")
+    suspend fun getSession(): SessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveSession(session: SessionEntity)
+
+    @Query("DELETE FROM app_session")
+    suspend fun clearSession()
+}

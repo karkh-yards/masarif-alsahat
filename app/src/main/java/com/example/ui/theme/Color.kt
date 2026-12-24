@@ -1,0 +1,51 @@
+package com.example.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+// Brand & Light Palette (matched to Stitch screenshots)
+val EmeraldPrimary = Color(0xFF006B2E)
+val EmeraldPrimaryDeep = Color(0xFF03682E)
+val EmeraldOnPrimary = Color(0xFFFFFFFF)
+val MintPrimaryContainer = Color(0xFFD7F5DA)
+val MintOnPrimaryContainer = Color(0xFF004D1F)
+
+val SageSecondary = Color(0xFF4B6850)
+val SageSecondaryContainer = Color(0xFFDCEEE0)
+val SageOnSecondaryContainer = Color(0xFF19351F)
+
+val SoftMintBackground = Color(0xFFF3F9F2)
+val SoftMintSurfaceLow = Color(0xFFEBF4EA)
+val CrispWhiteSurface = Color(0xFFFFFFFF)
+val MintBorder = Color(0xFFD1E2D0)
+val MintBorderStrong = Color(0xFF006B2E)
+
+val CharcoalText = Color(0xFF121C14)
+val MutedSageText = Color(0xFF536656)
+
+val DeletePillBackground = Color(0xFFFDE2E4)
+val DeletePillText = Color(0xFFB3261E)
+val UnreadBadgeRed = Color(0xFFD92D20)
+val UnreadNotificationBg = Color(0xFFE4F7E6)
+val IconTileBg = Color(0xFFDAF5DC)
+val EditChipBg = Color(0xFFDDF5DF)
+val EditChipText = Color(0xFF005B26)
+val PendingAuditBg = Color(0xFFFFF3DC)
+val PendingAuditText = Color(0xFF8A5300)
+val ExchangeSourceBg = Color(0xFFE0F0FF)
+val ExchangeSourceText = Color(0xFF0B4F8A)
+val ManagerSourceBg = Color(0xFFE6F4E8)
+val ManagerSourceText = Color(0xFF005B26)
+
+// Dark Palette (matched to Design System swatch card)
+val DarkPrimaryGreen = Color(0xFF79DB8D)
+val DarkOnPrimary = Color(0xFF003915)
+val DarkPrimaryContainer = Color(0xFF005321)
+val DarkOnPrimaryContainer = Color(0xFF95F7A7)
+val DarkSecondarySage = Color(0xFFA9D0AB)
+val DarkTertiaryRose = Color(0xFFFFB2BD)
+val DarkSurface = Color(0xFF0F1510)
+val DarkSurfaceVariant = Color(0xFF18221A)
+val DarkSurfaceHigh = Color(0xFF212E24)
+val DarkBorder = Color(0xFF314235)
+val DarkTextPrimary = Color(0xFFE6EFE7)
+val DarkTextSecondary = Color(0xFFA8B9AA)

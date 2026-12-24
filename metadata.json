@@ -1,0 +1,6 @@
+{
+  "name": "مصاريف الساحات",
+  "description": "تطبيق تسجيل ومتابعة مصاريف الساحات اليومية والشهرية بالدينار العراقي للمدير والعمال",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

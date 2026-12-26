@@ -400,4 +400,100 @@ test("Signed-in workers can read shared yards catalog; only manager can modify y
   await assertFails(workerADb.collection("yards").doc("3").delete());
 });
 
+test("Only verified manager can edit yard currentEmployeeName, append change logs, and register FCM tokens", async () => {
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+
+  await assertSucceeds(
+    managerDb.collection("yards").doc("1").set({
+      ownerUid: MANAGER_UID,
+      numericId: 1,
+      name: "ساحة الدولي",
+      currentEmployeeName: "حسنين",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Manager updates currentEmployeeName
+  await assertSucceeds(
+    managerDb.collection("yards").doc("1").update({
+      currentEmployeeName: "علي البديل",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Worker strictly denied from updating currentEmployeeName
+  await assertFails(
+    workerADb.collection("yards").doc("1").update({
+      currentEmployeeName: "مخترق",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Manager appends immutable employee change log
+  await assertSucceeds(
+    managerDb.collection("employee_change_logs").doc("log_1").set({
+      ownerUid: MANAGER_UID,
+      numericId: 101,
+      yardId: 1,
+      yardName: "ساحة الدولي",
+      oldName: "حسنين",
+      newName: "علي البديل",
+      changedByName: "غسان (مدير عام)",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  // Even manager cannot overwrite or delete audit history
+  await assertFails(
+    managerDb.collection("employee_change_logs").doc("log_1").update({
+      newName: "مزور",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(managerDb.collection("employee_change_logs").doc("log_1").delete());
+
+  // Worker cannot read or write employee change logs or manager FCM tokens
+  await assertFails(workerADb.collection("employee_change_logs").get());
+  await assertFails(
+    workerADb.collection("employee_change_logs").doc("log_2").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 102,
+      yardId: 1,
+      yardName: "ساحة الدولي",
+      oldName: "حسنين",
+      newName: "بديل",
+      changedByName: "worker",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Manager registers FCM token; worker strictly denied
+  await assertSucceeds(
+    managerDb.collection("manager_fcm_tokens").doc("tok_ghassan").set({
+      ownerUid: MANAGER_UID,
+      token: "fcm_valid_token_1234567890abcdef",
+      managerName: "غسان",
+      role: "MANAGER",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(workerADb.collection("manager_fcm_tokens").get());
+  await assertFails(
+    workerADb.collection("manager_fcm_tokens").doc("tok_worker").set({
+      ownerUid: WORKER_A_UID,
+      token: "fcm_valid_token_1234567890abcdef",
+      managerName: "ياسر",
+      role: "MANAGER",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+
 

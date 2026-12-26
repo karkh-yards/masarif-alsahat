@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AuditFilter
 import com.example.data.local.DateFilter
+import com.example.data.local.EmployeeChangeLogEntity
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
 import com.example.data.local.NotificationEntity
@@ -94,6 +95,7 @@ data class YardExpensesUiState(
     val allExpenses: List<ExpenseEntity> = emptyList(),
     val allReceivedAmounts: List<ReceivedAmountEntity> = emptyList(),
     val notifications: List<NotificationEntity> = emptyList(),
+    val employeeChangeLogs: List<EmployeeChangeLogEntity> = emptyList(),
     val unreadNotificationsCount: Int = 0,
     val selectedHomeYardId: Long? = null,
     val selectedHomeCategory: ExpenseCategory = ExpenseCategory.FOOD,
@@ -143,8 +145,8 @@ data class YardExpensesUiState(
                 allExpenses
             } else {
                 val yardId = user.assignedYardId ?: return emptyList()
-                // Yard account strictly sees ONLY its own yard's expenses
-                allExpenses.filter { it.yardId == yardId }
+                // Yard account strictly sees ONLY its own yard AND its own expenses
+                allExpenses.filter { it.yardId == yardId && it.userId == user.id }
             }
         }
 
@@ -465,6 +467,7 @@ private data class DataBundle(
     val notifications: List<NotificationEntity>,
     val unreadCount: Int,
     val cloudSyncState: CloudSyncState,
+    val employeeChangeLogs: List<EmployeeChangeLogEntity>,
 )
 
 class MainViewModel(
@@ -484,7 +487,10 @@ class MainViewModel(
             repository.sessionFlow,
             repository.usersFlow,
             repository.yardsFlow,
-        ) { session, users, yards -> Triple(session, users, yards) },
+            repository.employeeChangeLogsFlow,
+        ) { session, users, yards, employeeLogs ->
+            Pair(Triple(session, users, yards), employeeLogs)
+        },
         combine(
             repository.expensesFlow,
             repository.receivedAmountsFlow,
@@ -492,10 +498,11 @@ class MainViewModel(
             repository.unreadNotificationCountFlow,
             repository.cloudSyncStateFlow,
         ) { expenses, received, notifications, unreadCount, cloudSync ->
-            DataBundle(expenses, received, notifications, unreadCount, cloudSync)
+            DataBundle(expenses, received, notifications, unreadCount, cloudSync, emptyList())
         },
         transientState,
-    ) { (session, users, yards), dataBundle, local ->
+    ) { (coreTriple, employeeLogs), dataBundle, local ->
+        val (session, users, yards) = coreTriple
         val rawUser = session?.let { s -> users.firstOrNull { it.id == s.loggedInUserId } }
         val currentUser = rawUser?.takeIf { it.isActive }
         val managers = users.filter { it.isManager }
@@ -526,6 +533,7 @@ class MainViewModel(
             allExpenses = dataBundle.expenses,
             allReceivedAmounts = dataBundle.receivedAmounts,
             notifications = dataBundle.notifications,
+            employeeChangeLogs = employeeLogs,
             unreadNotificationsCount = dataBundle.unreadCount,
             selectedHomeYardId = resolvedHomeYardId,
             selectedHomeCategory = local.selectedHomeCategory,
@@ -614,7 +622,14 @@ class MainViewModel(
         if (!user.isManager && (screen == AppScreen.NOTIFICATIONS || screen == AppScreen.MANAGE)) {
             return
         }
-        transientState.value = transientState.value.copy(currentScreen = screen)
+        transientState.value = if (screen == AppScreen.LOG && user.isManager) {
+            transientState.value.copy(
+                currentScreen = screen,
+                expenseFilters = transientState.value.expenseFilters.copy(selectedYardId = null),
+            )
+        } else {
+            transientState.value.copy(currentScreen = screen)
+        }
     }
 
     fun navigateBack() {
@@ -1154,6 +1169,21 @@ class MainViewModel(
             when (val result = repository.deleteYard(actor, yard)) {
                 is RepoResult.Success -> {
                     _events.tryEmit(UiEvent.ShowMessage("تم حذف ${yard.name}"))
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun updateYardEmployeeName(yardId: Long, newEmployeeName: String) {
+        val actor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            when (val result = repository.updateYardEmployeeName(actor, yardId, newEmployeeName)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث اسم موظف الساحة وحفظ السجل بنجاح"))
                 }
 
                 is RepoResult.Error -> {

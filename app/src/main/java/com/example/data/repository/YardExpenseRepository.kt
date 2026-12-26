@@ -7,6 +7,7 @@ import com.example.data.firebase.FirebaseService
 import com.example.data.firebase.OperationType
 import com.example.data.firebase.await
 import com.example.data.local.AppDatabase
+import com.example.data.local.EmployeeChangeLogEntity
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
 import com.example.data.local.NotificationEntity
@@ -79,6 +80,7 @@ class YardExpenseRepository(
     private val expenseDao = database.expenseDao()
     private val receivedAmountDao = database.receivedAmountDao()
     private val notificationDao = database.notificationDao()
+    private val employeeChangeLogDao = database.employeeChangeLogDao()
     private val sessionDao = database.sessionDao()
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,6 +101,9 @@ class YardExpenseRepository(
 
     private val _yardsFlow = MutableStateFlow<List<YardEntity>>(emptyList())
     val yardsFlow: Flow<List<YardEntity>> = _yardsFlow.asStateFlow()
+
+    private val _employeeChangeLogsFlow = MutableStateFlow<List<EmployeeChangeLogEntity>>(emptyList())
+    val employeeChangeLogsFlow: Flow<List<EmployeeChangeLogEntity>> = _employeeChangeLogsFlow.asStateFlow()
 
     private val _cloudSyncStateFlow = MutableStateFlow(
         if (firestore == null && !requireCloudSync) {
@@ -123,6 +128,8 @@ class YardExpenseRepository(
     private var remoteReceivedByDocId: Map<String, ReceivedAmountEntity> = emptyMap()
     private var localNotificationsCache: List<NotificationEntity> = emptyList()
     private var remoteNotificationsByDocId: Map<String, NotificationEntity> = emptyMap()
+    private var localEmployeeLogsCache: List<EmployeeChangeLogEntity> = emptyList()
+    private var remoteEmployeeLogsByDocId: Map<String, EmployeeChangeLogEntity> = emptyMap()
 
     // Exact Firestore document ID maps so updates/deletes/audits never collide across devices
     private val expenseDocIdsById = ConcurrentHashMap<Long, String>()
@@ -140,11 +147,13 @@ class YardExpenseRepository(
     private var receivedRoomJob: Job? = null
     private var notificationsRoomJob: Job? = null
     private var yardsRoomJob: Job? = null
+    private var employeeChangeLogsRoomJob: Job? = null
 
     private var expensesListener: ListenerRegistration? = null
     private var receivedListener: ListenerRegistration? = null
     private var notificationsListener: ListenerRegistration? = null
     private var yardsListener: ListenerRegistration? = null
+    private var employeeChangeLogsListener: ListenerRegistration? = null
 
     private fun currentCloudUidOrNull(): String? {
         return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
@@ -168,7 +177,8 @@ class YardExpenseRepository(
             sourceList
         } else {
             val yardId = localUser.assignedYardId
-            if (yardId == null) emptyList() else sourceList.filter { it.yardId == yardId }
+            // Yard account strictly sees ONLY its own yard AND its own recorded expenses
+            if (yardId == null) emptyList() else sourceList.filter { it.yardId == yardId && it.userId == localUser.id }
         }
         _expensesFlow.value = filtered.sortedByDescending { it.createdAt }
     }
@@ -232,6 +242,8 @@ class YardExpenseRepository(
         remoteReceivedByDocId = emptyMap()
         localNotificationsCache = emptyList()
         remoteNotificationsByDocId = emptyMap()
+        localEmployeeLogsCache = emptyList()
+        remoteEmployeeLogsByDocId = emptyMap()
         expenseDocIdsById.clear()
         receivedDocIdsById.clear()
         notificationDocIdsById.clear()
@@ -239,10 +251,12 @@ class YardExpenseRepository(
         seenNotificationDocIds.clear()
         notificationsInitialSnapshotLoaded = false
 
-        // Always keep yards observable from Room only until Firestore yards catalog loads
+        // Always keep yards observable from Room until Firestore yards catalog loads
         yardsRoomJob = repoScope.launch {
             yardDao.observeAllYards().collect { localYards ->
-                if (localYards.isNotEmpty() && _yardsFlow.value.isEmpty()) {
+                if (localYards.isNotEmpty() && remoteExpensesByDocId.isEmpty() && _yardsFlow.value.isEmpty()) {
+                    _yardsFlow.value = localYards
+                } else if (localYards.isNotEmpty() && firestore == null) {
                     _yardsFlow.value = localYards
                 }
             }
@@ -253,6 +267,7 @@ class YardExpenseRepository(
             _expensesFlow.value = emptyList()
             _receivedAmountsFlow.value = emptyList()
             _notificationsFlow.value = emptyList()
+            _employeeChangeLogsFlow.value = emptyList()
             _unreadNotificationCountFlow.value = 0
             _cloudSyncStateFlow.value = CloudSyncState(
                 status = CloudSyncStatus.DISCONNECTED,
@@ -293,6 +308,12 @@ class YardExpenseRepository(
                         publishNotifications(localUser, cloudOnly = false)
                     }
                 }
+                employeeChangeLogsRoomJob = repoScope.launch {
+                    employeeChangeLogDao.observeAllLogs().collect { list ->
+                        localEmployeeLogsCache = list
+                        _employeeChangeLogsFlow.value = list.sortedByDescending { it.createdAt }
+                    }
+                }
             } else {
                 val yardId = localUser.assignedYardId
                 if (yardId != null) {
@@ -314,6 +335,7 @@ class YardExpenseRepository(
                 }
                 _notificationsFlow.value = emptyList()
                 _unreadNotificationCountFlow.value = 0
+                _employeeChangeLogsFlow.value = emptyList()
             }
             return
         }
@@ -450,7 +472,7 @@ class YardExpenseRepository(
             _unreadNotificationCountFlow.value = 0
         }
 
-        // Shared Yards catalog listener (readable by ALL signed-in users so yardId matches identically)
+        // Shared Yards catalog listener (readable by ALL signed-in users so employee name updates propagate live to everyone)
         yardsListener = fs.collection("yards").addSnapshotListener { snapshot, error ->
             if (error != null) {
                 if (auth?.currentUser?.uid == uid) {
@@ -461,15 +483,48 @@ class YardExpenseRepository(
             if (snapshot != null && !snapshot.isEmpty) {
                 val parsed = mutableListOf<YardEntity>()
                 for (doc in snapshot.documents) {
-                    val yard = FirebaseService.docToYard(doc) ?: continue
+                    val rawYard = FirebaseService.docToYard(doc) ?: continue
+                    val resolvedEmployee = rawYard.currentEmployeeName.ifBlank {
+                        defaultEmployeeNameForYard(rawYard.name)
+                    }
+                    val yard = rawYard.copy(currentEmployeeName = resolvedEmployee)
                     parsed.add(yard)
                     yardDocIdsById[yard.id] = doc.id
                 }
                 val sorted = parsed.sortedBy { it.id }
                 if (sorted.isNotEmpty()) {
                     _yardsFlow.value = sorted
+                    repoScope.launch {
+                        for (y in sorted) {
+                            runCatching { yardDao.updateCurrentEmployeeName(y.id, y.currentEmployeeName) }
+                        }
+                    }
                 }
             }
+        }
+
+        // Employee name change audit history listener (strictly Manager-only)
+        if (localUser.isManager && isCloudManager) {
+            employeeChangeLogsListener = fs.collection("employee_change_logs")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        if (auth?.currentUser?.uid == uid) {
+                            FirebaseService.handleFirestoreError(error, OperationType.LIST, "employee_change_logs")
+                        }
+                        return@addSnapshotListener
+                    }
+                    if (snapshot != null) {
+                        val map = LinkedHashMap<String, EmployeeChangeLogEntity>()
+                        for (doc in snapshot.documents) {
+                            val parsed = FirebaseService.docToEmployeeChangeLog(doc) ?: continue
+                            map[doc.id] = parsed
+                        }
+                        remoteEmployeeLogsByDocId = map
+                        _employeeChangeLogsFlow.value = map.values.sortedByDescending { it.createdAt }
+                    }
+                }
+        } else {
+            _employeeChangeLogsFlow.value = emptyList()
         }
     }
 
@@ -482,6 +537,8 @@ class YardExpenseRepository(
         notificationsRoomJob = null
         yardsRoomJob?.cancel()
         yardsRoomJob = null
+        employeeChangeLogsRoomJob?.cancel()
+        employeeChangeLogsRoomJob = null
 
         expensesListener?.remove()
         expensesListener = null
@@ -491,6 +548,8 @@ class YardExpenseRepository(
         notificationsListener = null
         yardsListener?.remove()
         yardsListener = null
+        employeeChangeLogsListener?.remove()
+        employeeChangeLogsListener = null
         activeSessionScopeKey = null
         notificationsInitialSnapshotLoaded = false
         seenNotificationDocIds.clear()
@@ -502,6 +561,8 @@ class YardExpenseRepository(
             remoteReceivedByDocId = emptyMap()
             localNotificationsCache = emptyList()
             remoteNotificationsByDocId = emptyMap()
+            localEmployeeLogsCache = emptyList()
+            remoteEmployeeLogsByDocId = emptyMap()
             expenseDocIdsById.clear()
             receivedDocIdsById.clear()
             notificationDocIdsById.clear()
@@ -509,31 +570,41 @@ class YardExpenseRepository(
             _expensesFlow.value = emptyList()
             _receivedAmountsFlow.value = emptyList()
             _notificationsFlow.value = emptyList()
+            _employeeChangeLogsFlow.value = emptyList()
             _unreadNotificationCountFlow.value = 0
         }
     }
 
     /**
-     * Ensures the 4 core yards, both managers (غسان - المدير العام, عبدالله - المدير التنفيذي),
-     * and default yard accounts exist while strictly preserving existing managers' login codes.
+     * Ensures the 4 core yards (with initial employee names: حسنين، أحمد لعيبي، ياسر، مزهر),
+     * both managers (غسان - المدير العام, عبدالله - المدير التنفيذي),
+     * and default yard accounts exist while strictly preserving existing login codes and usernames.
      */
     suspend fun ensureSeeded(firebaseUser: FirebaseUser? = auth?.currentUser) {
         seedMutex.withLock {
             if (yardDao.countYards() == 0 && userDao.countUsers() == 0) {
                 database.withTransaction {
-                    val intlId = yardDao.insertYard(YardEntity(name = "ساحة الدولي"))
-                    val internalId = yardDao.insertYard(YardEntity(name = "ساحة الداخلي"))
-                    val indId = yardDao.insertYard(YardEntity(name = "ساحة الصناعي"))
-                    val alexId = yardDao.insertYard(YardEntity(name = "ساحة الإسكندرية"))
+                    val intlId = yardDao.insertYard(
+                        YardEntity(name = "ساحة الدولي", currentEmployeeName = "حسنين"),
+                    )
+                    val internalId = yardDao.insertYard(
+                        YardEntity(name = "ساحة الداخلي", currentEmployeeName = "أحمد لعيبي"),
+                    )
+                    val indId = yardDao.insertYard(
+                        YardEntity(name = "ساحة الصناعي", currentEmployeeName = "ياسر"),
+                    )
+                    val alexId = yardDao.insertYard(
+                        YardEntity(name = "ساحة الإسكندرية", currentEmployeeName = "مزهر"),
+                    )
 
                     // Fresh database: General Manager Ghassan starts with default initial code;
                     // Executive Manager Abdullah is created without a code so Ghassan sets it in Manage Accounts.
                     insertSeedUser(GENERAL_MANAGER_NAME, GENERAL_MANAGER_NAME, GENERAL_MANAGER_NAME, DEFAULT_INITIAL_PASSWORD, UserRole.MANAGER, null)
                     insertSeedUserWithoutPassword(EXECUTIVE_MANAGER_NAME, EXECUTIVE_MANAGER_NAME, EXECUTIVE_MANAGER_NAME, UserRole.EXECUTIVE_MANAGER, null)
-                    insertSeedUser("أبو حيدر", "أبو حيدر", "07701111111", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, intlId)
-                    insertSeedUser("كاظم", "كاظم", "07702222222", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, internalId)
-                    insertSeedUser("جاسم", "جاسم", "07704444444", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, indId)
-                    insertSeedUser("صادق", "صادق", "07703333333", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, alexId)
+                    insertSeedUser("حسنين", "intl", "intl", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, intlId)
+                    insertSeedUser("أحمد لعيبي", "internal", "internal", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, internalId)
+                    insertSeedUser("ياسر", "industrial", "industrial", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, indId)
+                    insertSeedUser("مزهر", "alex", "alex", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, alexId)
                 }
             } else {
                 // Existing database: keep existing login codes (passwordHash/passwordSalt) and usernames untouched!
@@ -561,6 +632,16 @@ class YardExpenseRepository(
                     val username = resolveUniqueUsername(EXECUTIVE_MANAGER_NAME, "abdullah_exec")
                     insertSeedUserWithoutPassword(EXECUTIVE_MANAGER_NAME, username, username, UserRole.EXECUTIVE_MANAGER, null)
                 }
+
+                // Backfill initial currentEmployeeName ONLY for yards that don't have one yet
+                for (yard in yardDao.getAllYards()) {
+                    if (yard.currentEmployeeName.isBlank()) {
+                        val defaultEmp = defaultEmployeeNameForYard(yard.name)
+                        if (defaultEmp.isNotBlank()) {
+                            yardDao.updateCurrentEmployeeName(yard.id, defaultEmp)
+                        }
+                    }
+                }
             }
 
             if (_yardsFlow.value.isEmpty()) {
@@ -570,19 +651,37 @@ class YardExpenseRepository(
             val fs = firestore
             if (fs != null && firebaseUser != null && FirebaseService.isBootstrappedManager(firebaseUser)) {
                 try {
-                    val yardsSnapshot = fs.collection("yards").limit(1).get().await()
+                    val yardsSnapshot = fs.collection("yards").get().await()
+                    val uid = firebaseUser.uid
                     if (yardsSnapshot.isEmpty) {
                         val defaultYards = yardDao.getAllYards()
-                        val uid = firebaseUser.uid
                         for (yard in defaultYards) {
-                            val payload = mapOf(
-                                "ownerUid" to uid,
-                                "numericId" to yard.id,
-                                "name" to yard.name.take(100),
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp(),
-                            )
+                            val empName = yard.currentEmployeeName.ifBlank { defaultEmployeeNameForYard(yard.name) }
+                            val payload = buildMap<String, Any> {
+                                put("ownerUid", uid)
+                                put("numericId", yard.id)
+                                put("name", yard.name.take(100))
+                                if (empName.isNotBlank()) put("currentEmployeeName", empName.take(100))
+                                put("createdAt", FieldValue.serverTimestamp())
+                                put("updatedAt", FieldValue.serverTimestamp())
+                            }
                             fs.collection("yards").document(yard.id.toString()).set(payload).await()
+                        }
+                    } else {
+                        for (doc in yardsSnapshot.documents) {
+                            val current = doc.getString("currentEmployeeName").orEmpty().trim()
+                            val name = doc.getString("name").orEmpty().trim()
+                            if (current.isBlank() && name.isNotBlank()) {
+                                val fallbackEmp = defaultEmployeeNameForYard(name)
+                                if (fallbackEmp.isNotBlank()) {
+                                    doc.reference.update(
+                                        mapOf(
+                                            "currentEmployeeName" to fallbackEmp.take(100),
+                                            "updatedAt" to FieldValue.serverTimestamp(),
+                                        ),
+                                    ).await()
+                                }
+                            }
                         }
                     }
                 } catch (e: CancellationException) {
@@ -764,7 +863,14 @@ class YardExpenseRepository(
 
         val note = noteRaw.trim().take(500)
         val normalizedYardName = yard.name.trim().take(100)
-        val actorDisplay = activeActor.displayNameWithRole.take(100)
+        val actorDisplay = if (activeActor.isManager) {
+            activeActor.displayNameWithRole.take(100)
+        } else {
+            yard.currentEmployeeName.trim()
+                .ifBlank { defaultEmployeeNameForYard(yard.name) }
+                .ifBlank { activeActor.displayNameWithRole }
+                .take(100)
+        }
         val numericYardId: Long = yard.id
         val numericUserId: Long = activeActor.id
 
@@ -896,9 +1002,9 @@ class YardExpenseRepository(
             val yardId = activeActor.assignedYardId
                 ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
             if (cloudMode) {
-                _expensesFlow.value.firstOrNull { it.id == expenseId && it.yardId == yardId }
+                _expensesFlow.value.firstOrNull { it.id == expenseId && it.yardId == yardId && it.userId == activeActor.id }
             } else {
-                expenseDao.getExpenseByIdAndYard(expenseId, yardId)
+                expenseDao.getExpenseByIdAndYard(expenseId, yardId)?.takeIf { it.userId == activeActor.id }
             }
         } ?: return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
 
@@ -969,6 +1075,11 @@ class YardExpenseRepository(
                 )
             }
             if (count > 0 && !activeActor.isManager) {
+                val yardForActor = yardDao.getYardById(existing.yardId)
+                val actorDisplay = yardForActor?.currentEmployeeName?.trim()
+                    ?.ifBlank { existing.userNameSnapshot }
+                    ?.ifBlank { activeActor.displayNameWithRole }
+                    ?: existing.userNameSnapshot
                 val editDetails = buildString {
                     append("تعديل مصروف")
                     if (existing.amountIqd != newAmountIqd) {
@@ -980,7 +1091,7 @@ class YardExpenseRepository(
                     NotificationEntity(
                         yardId = existing.yardId,
                         yardName = existing.yardNameSnapshot,
-                        userName = activeActor.fullName,
+                        userName = actorDisplay,
                         category = newCategory.name,
                         amountIqd = newAmountIqd,
                         note = editDetails,
@@ -1058,7 +1169,7 @@ class YardExpenseRepository(
             return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
         }
 
-        if (!activeActor.isManager && expense.yardId != activeActor.assignedYardId) {
+        if (!activeActor.isManager && (expense.yardId != activeActor.assignedYardId || expense.userId != activeActor.id)) {
             return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
         }
 
@@ -1171,7 +1282,14 @@ class YardExpenseRepository(
 
         val note = noteRaw.trim().take(500)
         val normalizedYardName = yard.name.trim().take(100)
-        val actorDisplay = activeActor.displayNameWithRole.take(100)
+        val actorDisplay = if (activeActor.isManager) {
+            activeActor.displayNameWithRole.take(100)
+        } else {
+            yard.currentEmployeeName.trim()
+                .ifBlank { defaultEmployeeNameForYard(yard.name) }
+                .ifBlank { activeActor.displayNameWithRole }
+                .take(100)
+        }
         val numericYardId: Long = yard.id
 
         val fs = firestore
@@ -1759,20 +1877,113 @@ class YardExpenseRepository(
         return RepoResult.Success(Unit)
     }
 
+    suspend fun updateYardEmployeeName(
+        actor: UserEntity,
+        yardId: Long,
+        newEmployeeNameRaw: String,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("تعديل اسم موظف الساحة متاح للمدير العام والمدير التنفيذي فقط")
+        }
+        val newName = newEmployeeNameRaw.trim().take(100)
+        if (newName.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم موظف صحيح (حرفين على الأقل)")
+        }
+
+        val yard = _yardsFlow.value.firstOrNull { it.id == yardId }
+            ?: yardDao.getYardById(yardId)
+            ?: return RepoResult.Error("الساحة المحددة غير موجودة")
+
+        val oldName = yard.currentEmployeeName.trim()
+            .ifBlank { defaultEmployeeNameForYard(yard.name) }
+            .ifBlank { "غير محدد" }
+        if (oldName == newName) {
+            return RepoResult.Error("الاسم الجديد مطابق للاسم الحالي")
+        }
+
+        val changedByName = activeActor.displayNameWithRole.take(100)
+        val yardName = yard.name.trim().take(100)
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (fs != null && uid != null) {
+            val yardDocId = yardDocIdsById[yard.id] ?: yard.id.toString()
+            val logDocRef = fs.collection("employee_change_logs").document()
+            val logNumericId = FirebaseService.safeNumericIdFromDocId(logDocRef.id)
+            return try {
+                fs.collection("yards").document(yardDocId).update(
+                    mapOf(
+                        "currentEmployeeName" to newName,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                ).await()
+
+                val logPayload = mapOf<String, Any>(
+                    "ownerUid" to uid,
+                    "numericId" to logNumericId,
+                    "yardId" to yard.id,
+                    "yardName" to yardName,
+                    "oldName" to oldName.take(100),
+                    "newName" to newName,
+                    "changedByName" to changedByName,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                logDocRef.set(logPayload).await()
+
+                runCatching { yardDao.updateCurrentEmployeeName(yard.id, newName) }
+                _yardsFlow.value = _yardsFlow.value.map {
+                    if (it.id == yard.id) it.copy(currentEmployeeName = newName) else it
+                }
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "yards/$yardDocId")
+                RepoResult.Error("تعذر تعديل اسم الموظف في السحابة: ${e.localizedMessage ?: "تحقق من الصلاحيات"}")
+            }
+        }
+
+        // Offline unit test mode
+        val now = System.currentTimeMillis()
+        database.withTransaction {
+            yardDao.updateCurrentEmployeeName(yard.id, newName)
+            employeeChangeLogDao.insertLog(
+                EmployeeChangeLogEntity(
+                    yardId = yard.id,
+                    yardName = yardName,
+                    oldName = oldName,
+                    newName = newName,
+                    changedByName = changedByName,
+                    createdAt = now,
+                ),
+            )
+        }
+        _yardsFlow.value = yardDao.getAllYards()
+        return RepoResult.Success(Unit)
+    }
+
     private suspend fun syncYardToFirestore(yardId: Long, yardName: String) {
         val fs = firestore ?: return
         val uid = currentCloudUidOrNull() ?: return
         if (!FirebaseService.isBootstrappedManager(auth?.currentUser)) return
         try {
-            fs.collection("yards").document(yardId.toString()).set(
-                mapOf(
-                    "ownerUid" to uid,
-                    "numericId" to yardId,
-                    "name" to yardName.take(100),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-            ).await()
+            val empName = defaultEmployeeNameForYard(yardName)
+            val payload = buildMap<String, Any> {
+                put("ownerUid", uid)
+                put("numericId", yardId)
+                put("name", yardName.take(100))
+                if (empName.isNotBlank()) put("currentEmployeeName", empName.take(100))
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            fs.collection("yards").document(yardId.toString()).set(payload).await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1836,5 +2047,15 @@ class YardExpenseRepository(
         const val ACCOUNT_DISABLED_MESSAGE = "هذا الحساب موقوف حالياً، يرجى التواصل مع المدير"
         const val CLOUD_REQUIRED_MESSAGE = "المزامنة السحابية غير متصلة حالياً. اضغط «ربط السحابة (Google)» حتى تظهر مصاريف كل الساحات مباشرة لدى المدير غسان ولا تضيع محلياً."
         private const val MAX_AMOUNT_IQD = 1_000_000_000_000L
+
+        fun defaultEmployeeNameForYard(yardName: String): String {
+            return when {
+                yardName.contains("الدولي") -> "حسنين"
+                yardName.contains("الإسكندرية") || yardName.contains("الاسكندرية") -> "مزهر"
+                yardName.contains("الصناعي") -> "ياسر"
+                yardName.contains("الداخلي") -> "أحمد لعيبي"
+                else -> ""
+            }
+        }
     }
 }

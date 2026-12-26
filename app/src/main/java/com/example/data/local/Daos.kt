@@ -28,6 +28,12 @@ interface YardDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertYard(yard: YardEntity): Long
 
+    @Update
+    suspend fun updateYard(yard: YardEntity)
+
+    @Query("UPDATE yards SET currentEmployeeName = :employeeName WHERE id = :yardId")
+    suspend fun updateCurrentEmployeeName(yardId: Long, employeeName: String)
+
     @Delete
     suspend fun deleteYard(yard: YardEntity)
 }
@@ -181,6 +187,18 @@ interface NotificationDao {
 
     @Query("DELETE FROM notifications WHERE yardId = :yardId")
     suspend fun deleteNotificationsForYard(yardId: Long)
+}
+
+@Dao
+interface EmployeeChangeLogDao {
+    @Query("SELECT * FROM employee_change_logs ORDER BY createdAt DESC")
+    fun observeAllLogs(): Flow<List<EmployeeChangeLogEntity>>
+
+    @Query("SELECT * FROM employee_change_logs ORDER BY createdAt DESC")
+    suspend fun getAllLogs(): List<EmployeeChangeLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertLog(log: EmployeeChangeLogEntity): Long
 }
 
 @Dao

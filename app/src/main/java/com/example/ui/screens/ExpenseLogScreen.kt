@@ -253,6 +253,86 @@ fun ExpenseLogScreen(
                     }
                 }
 
+                // Per-Yard Today Breakdown directly under Grand Total (Manager only)
+                if (uiState.isManager && uiState.yards.isNotEmpty()) {
+                    item {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("log_per_yard_totals_card"),
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                uiState.yards.chunked(2).forEach { pair ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        pair.forEach { yard ->
+                                            val amount = uiState.todayTotalsByYard[yard.id] ?: 0L
+                                            val isSelected = filters.selectedYardId == yard.id
+                                            Surface(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(48.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable {
+                                                        onYardFilterChange(if (isSelected) null else yard.id)
+                                                    }
+                                                    .testTag("log_per_yard_item_${yard.id}"),
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (isSelected) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.6f)
+                                                },
+                                                border = if (isSelected) {
+                                                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                                                } else {
+                                                    null
+                                                },
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .padding(horizontal = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                ) {
+                                                    Text(
+                                                        text = "${yard.shortArabicName}:",
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Spacer(modifier = Modifier.width(4.dp))
+                                                    Text(
+                                                        text = FormatUtils.formatIqd(amount),
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontWeight = FontWeight.Bold,
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        if (pair.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Independent 5-Category Totals Strip (includes مجموع الوصولات separately)
                 item {
                     val categoryTotals = uiState.totalsByCategory
@@ -415,84 +495,6 @@ fun ExpenseLogScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                        }
-                    }
-                }
-
-                // Per-Yard Today Breakdown (Manager only)
-                if (uiState.isManager && uiState.yards.isNotEmpty()) {
-                    item {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                uiState.yards.chunked(2).forEach { pair ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        pair.forEach { yard ->
-                                            val amount = uiState.todayTotalsByYard[yard.id] ?: 0L
-                                            val isSelected = filters.selectedYardId == yard.id
-                                            Surface(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .height(48.dp)
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .clickable {
-                                                        onYardFilterChange(if (isSelected) null else yard.id)
-                                                    },
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = if (isSelected) {
-                                                    MaterialTheme.colorScheme.primaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.6f)
-                                                },
-                                                border = if (isSelected) {
-                                                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-                                                } else {
-                                                    null
-                                                },
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .padding(horizontal = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                ) {
-                                                    Text(
-                                                        text = yard.name,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f),
-                                                    )
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text(
-                                                        text = FormatUtils.formatNumber(amount),
-                                                        style = MaterialTheme.typography.labelLarge.copy(
-                                                            fontWeight = FontWeight.Bold,
-                                                        ),
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        maxLines = 1,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        if (pair.size == 1) {
-                                            Spacer(modifier = Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -746,7 +748,7 @@ fun ExpenseLogScreen(
                     }
                 } else {
                     items(filteredExpenses, key = { it.id }) { expense ->
-                        val canEdit = uiState.isManager || expense.yardId == user.assignedYardId
+                        val canEdit = uiState.isManager || (expense.yardId == user.assignedYardId && expense.userId == user.id)
                         ExpenseLogCard(
                             expense = expense,
                             isManager = uiState.isManager,
@@ -937,7 +939,7 @@ private fun ExpenseLogCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${expense.userNameSnapshot} • ${FormatUtils.formatExpenseTimestamp(expense.createdAt)}",
+                        text = "بواسطة ${expense.userNameSnapshot} • ${FormatUtils.formatExpenseTimestamp(expense.createdAt)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

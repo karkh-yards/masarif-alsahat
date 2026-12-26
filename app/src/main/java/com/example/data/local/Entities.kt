@@ -54,8 +54,12 @@ enum class AuditFilter(val arabicLabel: String) {
 data class YardEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
+    val currentEmployeeName: String = "",
     val createdAt: Long = System.currentTimeMillis(),
-)
+) {
+    val shortArabicName: String
+        get() = name.removePrefix("ساحة ").trim().ifBlank { name }
+}
 
 @Entity(
     tableName = "users",
@@ -164,6 +168,23 @@ data class NotificationEntity(
     val amountIqd: Long,
     val note: String,
     val isRead: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "employee_change_logs",
+    indices = [
+        Index(value = ["yardId"]),
+        Index(value = ["createdAt"]),
+    ],
+)
+data class EmployeeChangeLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val yardId: Long,
+    val yardName: String,
+    val oldName: String,
+    val newName: String,
+    val changedByName: String,
     val createdAt: Long = System.currentTimeMillis(),
 )
 

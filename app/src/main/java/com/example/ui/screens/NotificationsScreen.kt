@@ -207,7 +207,6 @@ private fun NotificationCard(
 ) {
     val isUnread = !notification.isRead
     val categoryLabel = ExpenseCategory.fromKey(notification.category).arabicLabel
-    val noteOrCategory = if (notification.note.isNotBlank()) notification.note else categoryLabel
 
     Surface(
         modifier = Modifier
@@ -276,10 +275,18 @@ private fun NotificationCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "بواسطة ${notification.userName} • $noteOrCategory • ${FormatUtils.formatRelativeTime(notification.createdAt)}",
+                    text = "بواسطة ${notification.userName} • $categoryLabel • ${FormatUtils.formatRelativeTime(notification.createdAt)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (notification.note.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = notification.note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                    )
+                }
             }
 
             if (isUnread) {

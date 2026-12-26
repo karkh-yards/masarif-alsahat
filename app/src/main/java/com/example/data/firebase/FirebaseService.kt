@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.annotation.Keep
 import com.example.R
+import com.example.data.local.EmployeeChangeLogEntity
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
 import com.example.data.local.NotificationEntity
@@ -104,6 +105,22 @@ data class FirestoreYard(
     val ownerUid: String = "",
     val numericId: Long = 0L,
     val name: String = "",
+    val currentEmployeeName: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreEmployeeChangeLog(
+    @DocumentId val docId: String = "",
+    val ownerUid: String = "",
+    val numericId: Long = 0L,
+    val yardId: Long = 1L,
+    val yardName: String = "",
+    val oldName: String = "",
+    val newName: String = "",
+    val changedByName: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
@@ -486,12 +503,42 @@ object FirebaseService {
             if (name.isBlank()) return null
             val numericId = readLong(doc, "numericId", 0L)
             val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val currentEmployeeName = readString(doc, "currentEmployeeName")
             val createdMillis = readTimestampMillis(doc, "createdAt")
                 ?: readTimestampMillis(doc, "updatedAt")
                 ?: System.currentTimeMillis()
-            YardEntity(id = id, name = name, createdAt = createdMillis)
+            YardEntity(
+                id = id,
+                name = name,
+                currentEmployeeName = currentEmployeeName,
+                createdAt = createdMillis,
+            )
         } catch (e: Exception) {
             Log.e("FirebaseService", "Error parsing yard doc ${doc.id}", e)
+            null
+        }
+    }
+
+    fun docToEmployeeChangeLog(doc: DocumentSnapshot): EmployeeChangeLogEntity? {
+        return try {
+            if (!doc.exists()) return null
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val yardId = readLong(doc, "yardId", 1L).coerceAtLeast(1L)
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
+                ?: System.currentTimeMillis()
+            EmployeeChangeLogEntity(
+                id = id,
+                yardId = yardId,
+                yardName = readString(doc, "yardName"),
+                oldName = readString(doc, "oldName"),
+                newName = readString(doc, "newName"),
+                changedByName = readString(doc, "changedByName"),
+                createdAt = createdMillis,
+            )
+        } catch (e: Exception) {
+            Log.e("FirebaseService", "Error parsing employee change log doc ${doc.id}", e)
             null
         }
     }
@@ -513,10 +560,10 @@ object FirebaseService {
     fun resolveYardIdForUser(fullName: String): Long? {
         return when {
             fullName.contains("غسان") || fullName.contains("عبدالله") || fullName.contains("خضير") -> null
-            fullName.contains("حيدر") -> 1L
-            fullName.contains("كاظم") -> 2L
-            fullName.contains("جاسم") -> 3L
-            fullName.contains("صادق") -> 4L
+            fullName.contains("حسنين") || fullName.contains("حيدر") -> 1L
+            fullName.contains("أحمد") || fullName.contains("لعيبي") || fullName.contains("كاظم") -> 2L
+            fullName.contains("ياسر") || fullName.contains("جاسم") -> 3L
+            fullName.contains("مزهر") || fullName.contains("صادق") -> 4L
             else -> 1L
         }
     }

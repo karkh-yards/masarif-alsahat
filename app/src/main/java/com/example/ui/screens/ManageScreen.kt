@@ -72,8 +72,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.EmployeeChangeLogEntity
 import com.example.data.local.UserEntity
 import com.example.data.local.YardEntity
+import com.example.data.repository.YardExpenseRepository
 import com.example.ui.YardExpensesUiState
 import com.example.ui.components.ActionPillButton
 import com.example.ui.components.EmptyStateCard
@@ -85,6 +87,7 @@ import com.example.ui.theme.EditChipBg
 import com.example.ui.theme.EditChipText
 import com.example.ui.theme.PendingAuditBg
 import com.example.ui.theme.PendingAuditText
+import com.example.util.FormatUtils
 
 @Composable
 fun ManageScreen(
@@ -98,14 +101,18 @@ fun ManageScreen(
     onToggleWorkerActive: (UserEntity) -> Unit,
     onDeleteWorker: (UserEntity) -> Unit,
     onUpdateManagerPassword: (targetManager: UserEntity, newPassword: String) -> Unit = { _, _ -> },
+    onUpdateYardEmployeeName: (yardId: Long, newEmployeeName: String) -> Unit = { _, _ -> },
 ) {
     BackHandler(onBack = onBack)
 
     val user = uiState.currentUser ?: return
-    var selectedTab by rememberSaveable { mutableIntStateOf(1) } // 1 = Accounts, 0 = Yards
+    if (!user.isManager) return
+    val hasPendingManagerSetup = uiState.managers.any { it.needsPasswordSetup }
+    var selectedTab by rememberSaveable { mutableIntStateOf(if (hasPendingManagerSetup) 1 else 0) } // 0 = Yards & Employees, 1 = Accounts
 
     var showAddYardDialog by rememberSaveable { mutableStateOf(false) }
     var yardToDelete by remember { mutableStateOf<YardEntity?>(null) }
+    var yardToEditEmployee by remember { mutableStateOf<YardEntity?>(null) }
 
     var showCreateAccountDialog by rememberSaveable { mutableStateOf(false) }
     var accountToEdit by remember { mutableStateOf<UserEntity?>(null) }
@@ -125,7 +132,7 @@ fun ManageScreen(
                 .widthIn(max = 600.dp),
         ) {
             ScreenTopBar(
-                title = "إدارة الحسابات والساحات",
+                title = "الإعدادات وإدارة الحسابات",
                 subtitle = "${user.roleArabicLabel} • ${user.fullName}",
                 onBack = onBack,
             )
@@ -146,7 +153,7 @@ fun ManageScreen(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     SegmentedTabButton(
-                        label = "الساحات (${uiState.yards.size})",
+                        label = "الساحات والموظفون (${uiState.yards.size})",
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
                         modifier = Modifier
@@ -188,6 +195,9 @@ fun ManageScreen(
                         }
                     } else {
                         items(uiState.yards, key = { it.id }) { yard ->
+                            val currentEmployee = yard.currentEmployeeName.ifBlank {
+                                YardExpenseRepository.defaultEmployeeNameForYard(yard.name)
+                            }.ifBlank { "غير محدد" }
                             val assignedAccounts = uiState.workers
                                 .filter { it.assignedYardId == yard.id }
                                 .joinToString("، ") { "${it.username}${if (!it.isActive) " (موقوف)" else ""}" }
@@ -195,10 +205,20 @@ fun ManageScreen(
 
                             YardManageCard(
                                 yard = yard,
-                                responsibleText = "الحساب: $assignedAccounts",
+                                currentEmployeeName = currentEmployee,
+                                responsibleText = "حساب الدخول: $assignedAccounts",
+                                canEditEmployee = user.isManager,
+                                onEditEmployee = { yardToEditEmployee = yard },
                                 onDelete = { yardToDelete = yard },
                             )
                         }
+                    }
+
+                    item {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        EmployeeChangeLogsSectionCard(
+                            logs = uiState.employeeChangeLogs,
+                        )
                     }
                 } else {
                     if (uiState.managers.isNotEmpty()) {
@@ -341,6 +361,17 @@ fun ManageScreen(
             onSave = { newPassword ->
                 onUpdateManagerPassword(mgr, newPassword)
                 managerToEditPassword = null
+            },
+        )
+    }
+
+    yardToEditEmployee?.let { yard ->
+        EditYardEmployeeDialog(
+            yard = yard,
+            onDismiss = { yardToEditEmployee = null },
+            onSave = { newEmployeeName ->
+                onUpdateYardEmployeeName(yard.id, newEmployeeName)
+                yardToEditEmployee = null
             },
         )
     }
@@ -608,7 +639,10 @@ private fun DashedAddButton(
 @Composable
 private fun YardManageCard(
     yard: YardEntity,
+    currentEmployeeName: String,
     responsibleText: String,
+    canEditEmployee: Boolean,
+    onEditEmployee: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Surface(
@@ -619,54 +653,226 @@ private fun YardManageCard(
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Warehouse,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp),
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warehouse,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = yard.name,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "الموظف الحالي: $currentEmployeeName",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = responsibleText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (canEditEmployee) {
+                    ActionPillButton(
+                        text = "تعديل الموظف",
+                        icon = Icons.Rounded.Edit,
+                        onClick = onEditEmployee,
+                        containerColor = EditChipBg,
+                        contentColor = EditChipText,
+                        modifier = Modifier.testTag("edit_yard_employee_${yard.id}"),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                ActionPillButton(
+                    text = stringResource(R.string.delete_action),
+                    icon = Icons.Rounded.DeleteOutline,
+                    onClick = onDelete,
+                    containerColor = DeletePillBackground,
+                    contentColor = DeletePillText,
+                    modifier = Modifier.testTag("delete_yard_${yard.id}"),
                 )
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = yard.name,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = responsibleText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            ActionPillButton(
-                text = stringResource(R.string.delete_action),
-                icon = Icons.Rounded.DeleteOutline,
-                onClick = onDelete,
-                containerColor = DeletePillBackground,
-                contentColor = DeletePillText,
-                modifier = Modifier.testTag("delete_yard_${yard.id}"),
-            )
         }
     }
+}
+
+@Composable
+private fun EmployeeChangeLogsSectionCard(
+    logs: List<EmployeeChangeLogEntity>,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("employee_change_logs_section"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "سجل تغييرات أسماء الموظفين (${logs.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (logs.isEmpty()) {
+                Text(
+                    text = "لا توجد تغييرات مسجلة بعد. عند تغيير اسم موظف أي ساحة سيُحفظ السجل هنا بالاسم القديم والجديد ومن قام بالتعديل والتاريخ والوقت.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                logs.forEach { log ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("employee_change_log_item_${log.id}"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = log.yardName,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "${FormatUtils.formatShortDate(log.createdAt)} • ${FormatUtils.formatExpenseTimestamp(log.createdAt)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = "من: ${log.oldName} ← إلى: ${log.newName}",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = "عدّله: ${log.changedByName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditYardEmployeeDialog(
+    yard: YardEntity,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    val currentName = yard.currentEmployeeName.ifBlank {
+        YardExpenseRepository.defaultEmployeeNameForYard(yard.name)
+    }
+    var newName by remember(yard) { mutableStateOf(currentName) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("تعديل موظف ${yard.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "الموظف الحالي: ${currentName.ifBlank { "غير محدد" }}\nتغيير الاسم يحدث المصاريف والإشعارات الجديدة فقط ولا يغيّر اسم المستخدم أو الرمز.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("اسم الموظف الجديد") },
+                    placeholder = { Text("أدخل اسم الموظف أو البديل") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_yard_employee_input"),
+                )
+            }
+        },
+        confirmButton = {
+            val trimmed = newName.trim()
+            Button(
+                onClick = { onSave(trimmed) },
+                enabled = trimmed.length >= 2 && trimmed != currentName.trim(),
+                modifier = Modifier.testTag("confirm_edit_yard_employee_button"),
+            ) {
+                Text(stringResource(R.string.save_action))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel_action))
+            }
+        },
+    )
 }
 
 @Composable

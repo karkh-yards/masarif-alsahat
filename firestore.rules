@@ -61,6 +61,28 @@ service cloud.firestore {
       return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
         data.numericId is int && data.numericId >= 1 &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        (!('currentEmployeeName' in data) || (data.currentEmployeeName is string && data.currentEmployeeName.size() <= 100)) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidEmployeeChangeLog(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.numericId is int && data.numericId >= 1 &&
+        data.yardId is int && data.yardId >= 1 &&
+        data.yardName is string && data.yardName.size() >= 1 && data.yardName.size() <= 100 &&
+        data.oldName is string && data.oldName.size() <= 100 &&
+        data.newName is string && data.newName.size() >= 1 && data.newName.size() <= 100 &&
+        data.changedByName is string && data.changedByName.size() >= 1 && data.changedByName.size() <= 100 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidManagerFcmToken(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.token is string && data.token.size() >= 16 && data.token.size() <= 512 &&
+        data.managerName is string && data.managerName.size() >= 1 && data.managerName.size() <= 100 &&
+        data.role is string && data.role in ['MANAGER', 'EXECUTIVE_MANAGER'] &&
         isValidTimestamp(data.createdAt) &&
         isValidTimestamp(data.updatedAt);
     }
@@ -164,7 +186,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && isBootstrappedManager();
     }
 
-    // Yards catalog (non-PII names & numericIds readable by all signed-in users so every account uses identical yardId values; writes strictly manager-only)
+    // Yards catalog (non-PII names, currentEmployeeName & numericIds readable by all signed-in users; writes strictly manager-only)
     match /yards/{yardId} {
       allow get: if isSignedIn() && isValidId(yardId);
       allow list: if isSignedIn();
@@ -173,7 +195,7 @@ service cloud.firestore {
         isValidYard(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().keys().hasAll(['ownerUid', 'numericId', 'name', 'createdAt', 'updatedAt']) &&
-        incoming().keys().hasOnly(['ownerUid', 'numericId', 'name', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'numericId', 'name', 'currentEmployeeName', 'createdAt', 'updatedAt']) &&
         isBootstrappedManager();
 
       allow update: if isSignedIn() && isValidId(yardId) &&
@@ -182,7 +204,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().numericId == existing().numericId &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'currentEmployeeName', 'updatedAt']);
 
       allow delete: if isSignedIn() && isValidId(yardId) && isBootstrappedManager();
     }
@@ -344,6 +366,47 @@ service cloud.firestore {
         ]);
 
       allow delete: if isSignedIn() && isValidId(accountId) && isBootstrappedManager();
+    }
+
+    // Employee Name Change Audit Log (strictly manager-only read & append-only create; immutable)
+    match /employee_change_logs/{logId} {
+      allow get, list: if isSignedIn() && isBootstrappedManager();
+
+      allow create: if isSignedIn() && isValidId(logId) &&
+        isBootstrappedManager() &&
+        isValidEmployeeChangeLog(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll([
+          'ownerUid', 'numericId', 'yardId', 'yardName',
+          'oldName', 'newName', 'changedByName', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerUid', 'numericId', 'yardId', 'yardName',
+          'oldName', 'newName', 'changedByName', 'createdAt', 'updatedAt'
+        ]);
+
+      allow update, delete: if false;
+    }
+
+    // Manager Push Notification FCM Tokens (strictly restricted to verified Managers only)
+    match /manager_fcm_tokens/{tokenId} {
+      allow get, list: if isSignedIn() && isBootstrappedManager();
+
+      allow create: if isSignedIn() && isValidId(tokenId) &&
+        isBootstrappedManager() &&
+        isValidManagerFcmToken(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().keys().hasAll(['ownerUid', 'token', 'managerName', 'role', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerUid', 'token', 'managerName', 'role', 'createdAt', 'updatedAt']);
+
+      allow update: if isSignedIn() && isValidId(tokenId) &&
+        isBootstrappedManager() &&
+        isValidManagerFcmToken(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['token', 'managerName', 'role', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(tokenId) && isBootstrappedManager();
     }
   }
 }

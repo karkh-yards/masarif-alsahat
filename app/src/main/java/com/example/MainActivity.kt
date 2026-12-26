@@ -1,9 +1,14 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -21,21 +26,31 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.firebase.CloudAuthResult
 import com.example.data.firebase.FirebaseService
+import com.example.data.firebase.GoogleCloudAuthHelper
 import com.example.data.local.AppDatabase
+import com.example.data.local.ExpenseCategory
 import com.example.data.repository.YardExpenseRepository
 import com.example.ui.AppScreen
 import com.example.ui.MainViewModel
@@ -49,21 +64,24 @@ import com.example.ui.screens.ReceivedAmountsScreen
 import com.example.ui.screens.UnifiedYardExpensesScreen
 import com.example.ui.screens.YardLoginScreen
 import com.example.ui.theme.YardExpensesTheme
-import kotlinx.coroutines.flow.collectLatest
-
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.platform.LocalContext
-import com.example.data.firebase.CloudAuthResult
-import com.example.data.firebase.GoogleCloudAuthHelper
 import com.example.util.FormatUtils
 import com.example.util.NotificationAlertPlayer
+import com.example.util.PushNotificationHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+
+    private var pendingOpenScreen by mutableStateOf<AppScreen?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching { FirebaseService.ensureInitialized(this) }
+        runCatching { PushNotificationHelper.ensureNotificationChannel(this) }
         runCatching { enableEdgeToEdge() }
+        handleNavigationIntent(intent)
         setContent {
             var darkTheme by remember { mutableStateOf(false) }
 
@@ -71,9 +89,24 @@ class MainActivity : ComponentActivity() {
                 YardExpensesApp(
                     darkTheme = darkTheme,
                     onToggleTheme = { darkTheme = !darkTheme },
+                    pendingOpenScreen = pendingOpenScreen,
+                    onConsumePendingOpenScreen = { pendingOpenScreen = null },
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        val screenName = intent?.getStringExtra(PushNotificationHelper.EXTRA_OPEN_SCREEN) ?: return
+        val target = AppScreen.entries.firstOrNull { it.name == screenName } ?: return
+        pendingOpenScreen = target
+        intent.removeExtra(PushNotificationHelper.EXTRA_OPEN_SCREEN)
     }
 }
 
@@ -81,8 +114,11 @@ class MainActivity : ComponentActivity() {
 private fun YardExpensesApp(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
+    pendingOpenScreen: AppScreen?,
+    onConsumePendingOpenScreen: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val viewModel: MainViewModel = viewModel(
         factory = viewModelFactory {
@@ -90,13 +126,28 @@ private fun YardExpensesApp(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
+                val db = AppDatabase.getInstance(app)
                 val repo = YardExpenseRepository(
-                    database = AppDatabase.getInstance(app),
+                    database = db,
                     firestore = runCatching { FirebaseService.getFirestoreOrNull(app) }.getOrNull(),
                     auth = runCatching { FirebaseService.getAuthOrNull(app) }.getOrNull(),
                     requireCloudSync = true,
                     onNewNotificationAlert = { notification ->
-                        NotificationAlertPlayer.playNewExpenseSound(app)
+                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                            val activeUserId = db.sessionDao().getSession()?.loggedInUserId
+                            val activeUser = activeUserId?.let { db.userDao().getUserById(it) }
+                            if (activeUser?.isManager == true && activeUser.isActive) {
+                                NotificationAlertPlayer.playNewExpenseSound(app)
+                                PushNotificationHelper.showExpensePushNotification(
+                                    context = app,
+                                    yardName = notification.yardName,
+                                    employeeName = notification.userName,
+                                    amountIqd = notification.amountIqd,
+                                    categoryKeyOrLabel = notification.category,
+                                    note = notification.note,
+                                )
+                            }
+                        }
                     },
                 )
                 MainViewModel(repo)
@@ -107,6 +158,79 @@ private fun YardExpensesApp(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var lastMessageIsError by remember { mutableStateOf(false) }
+    var notificationsEnabled by remember {
+        mutableStateOf(PushNotificationHelper.areNotificationsEnabled(context))
+    }
+    var permissionRequestedOnce by rememberSaveable { mutableStateOf(false) }
+    var autoPromptedManagerId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        notificationsEnabled = PushNotificationHelper.areNotificationsEnabled(context) && granted
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsEnabled = PushNotificationHelper.areNotificationsEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val requestOrOpenNotifications: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !PushNotificationHelper.hasPostNotificationPermission(context) &&
+            !permissionRequestedOnce
+        ) {
+            permissionRequestedOnce = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            PushNotificationHelper.openAppNotificationSettings(context)
+        }
+    }
+
+    // Auto-prompt notification permission when a Manager signs in on Android 13+
+    LaunchedEffect(uiState.currentUser?.id, uiState.isManager) {
+        val user = uiState.currentUser
+        if (user != null && user.isManager && autoPromptedManagerId != user.id) {
+            autoPromptedManagerId = user.id
+            notificationsEnabled = PushNotificationHelper.areNotificationsEnabled(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !PushNotificationHelper.hasPostNotificationPermission(context) &&
+                !permissionRequestedOnce
+            ) {
+                permissionRequestedOnce = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Sync FCM registration token strictly for Managers (and remove for Yard Employee accounts)
+    LaunchedEffect(uiState.currentUser?.id, uiState.currentUser?.isManager, uiState.cloudSyncState.status) {
+        withContext(Dispatchers.IO) {
+            PushNotificationHelper.syncManagerFcmToken(
+                context = context,
+                firestore = runCatching { FirebaseService.getFirestoreOrNull(context) }.getOrNull(),
+                auth = runCatching { FirebaseService.getAuthOrNull(context) }.getOrNull(),
+                currentUser = uiState.currentUser,
+            )
+        }
+    }
+
+    // Handle tapping a push notification -> navigate directly to Expense Log (for Managers)
+    LaunchedEffect(uiState.isReady, uiState.currentUser?.id, pendingOpenScreen) {
+        val target = pendingOpenScreen
+        val user = uiState.currentUser
+        if (uiState.isReady && user != null && target != null) {
+            if (target == AppScreen.LOG || user.isManager) {
+                viewModel.navigateTo(target)
+            }
+            onConsumePendingOpenScreen()
+        }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collectLatest { event ->
@@ -120,9 +244,10 @@ private fun YardExpensesApp(
                 }
                 is UiEvent.PlayNotificationAlert -> {
                     NotificationAlertPlayer.playNewExpenseSound(context)
+                    val categoryLabel = ExpenseCategory.fromKey(event.notification.category).arabicLabel
                     lastMessageIsError = false
                     snackbarHostState.showSnackbar(
-                        message = "مصروف جديد: ${FormatUtils.formatIqd(event.notification.amountIqd)} من ${event.notification.yardName} (${event.notification.userName})",
+                        message = "مصروف جديد: ${FormatUtils.formatIqd(event.notification.amountIqd)} ($categoryLabel) • ${event.notification.yardName} • بواسطة ${event.notification.userName}",
                         duration = SnackbarDuration.Short,
                     )
                 }
@@ -203,6 +328,8 @@ private fun YardExpensesApp(
                         onNoteChange = viewModel::updateHomeNote,
                         onSaveExpense = viewModel::saveExpense,
                         onConnectCloud = connectCloudAccount,
+                        showNotificationDisabledBanner = uiState.isManager && !notificationsEnabled,
+                        onEnableNotifications = requestOrOpenNotifications,
                     )
 
                     AppScreen.CATEGORY_TABLE.name -> CategoryTableScreen(
@@ -284,6 +411,7 @@ private fun YardExpensesApp(
                         onToggleWorkerActive = viewModel::toggleWorkerActive,
                         onDeleteWorker = viewModel::deleteWorker,
                         onUpdateManagerPassword = viewModel::updateManagerPassword,
+                        onUpdateYardEmployeeName = viewModel::updateYardEmployeeName,
                     )
                 }
             }

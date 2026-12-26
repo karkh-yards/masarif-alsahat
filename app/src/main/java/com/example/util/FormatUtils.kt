@@ -45,6 +45,18 @@ object FormatUtils {
         return if (value >= 1L) value else null
     }
 
+    fun parseNonNegativeIqd(raw: String): Long {
+        val cleaned = raw
+            .replace(",", "")
+            .replace("،", "")
+            .replace(" ", "")
+            .trim()
+        if (cleaned.isEmpty()) return 0L
+        val normalized = convertArabicDigitsToLatin(cleaned).filter { it.isDigit() }
+        if (normalized.isEmpty()) return 0L
+        return normalized.take(12).toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+    }
+
     fun convertArabicDigitsToLatin(input: String): String {
         val sb = StringBuilder(input.length)
         for (ch in input) {

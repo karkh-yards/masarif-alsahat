@@ -95,6 +95,8 @@ data class YardExpensesUiState(
     val selectedHomeYardId: Long? = null,
     val selectedHomeCategory: ExpenseCategory = ExpenseCategory.FOOD,
     val homeAmountInput: String = "",
+    val homeIronAmountInput: String = "",
+    val homeScrapAmountInput: String = "",
     val homeNoteInput: String = "",
     val loginError: String? = null,
     val isBusy: Boolean = false,
@@ -106,6 +108,15 @@ data class YardExpensesUiState(
     val categoryTableFilters: CategoryTableFilterState = CategoryTableFilterState(),
 ) {
     val isManager: Boolean get() = currentUser?.isManager == true
+
+    val ironTotalIqd: Long
+        get() = FormatUtils.parseNonNegativeIqd(homeIronAmountInput)
+
+    val scrapTotalIqd: Long
+        get() = FormatUtils.parseNonNegativeIqd(homeScrapAmountInput)
+
+    val receiptsGrandTotalIqd: Long
+        get() = (ironTotalIqd + scrapTotalIqd).coerceAtLeast(0L)
 
     val assignedYard: YardEntity?
         get() = currentUser?.assignedYardId?.let { id -> yards.firstOrNull { it.id == id } }
@@ -408,6 +419,8 @@ private data class LocalTransientState(
     val selectedHomeYardId: Long? = null,
     val selectedHomeCategory: ExpenseCategory = ExpenseCategory.FOOD,
     val homeAmountInput: String = "",
+    val homeIronAmountInput: String = "",
+    val homeScrapAmountInput: String = "",
     val homeNoteInput: String = "",
     val loginError: String? = null,
     val isBusy: Boolean = false,
@@ -486,6 +499,8 @@ class MainViewModel(
             selectedHomeYardId = resolvedHomeYardId,
             selectedHomeCategory = local.selectedHomeCategory,
             homeAmountInput = local.homeAmountInput,
+            homeIronAmountInput = local.homeIronAmountInput,
+            homeScrapAmountInput = local.homeScrapAmountInput,
             homeNoteInput = local.homeNoteInput,
             loginError = local.loginError,
             isBusy = local.isBusy,
@@ -636,6 +651,32 @@ class MainViewModel(
         transientState.value = transientState.value.copy(homeAmountInput = filtered)
     }
 
+    fun updateHomeIronAmount(value: String) {
+        val normalized = FormatUtils.convertArabicDigitsToLatin(value)
+            .filter { it in '0'..'9' }
+            .take(12)
+        val current = transientState.value
+        val combined = FormatUtils.parseNonNegativeIqd(normalized) +
+            FormatUtils.parseNonNegativeIqd(current.homeScrapAmountInput)
+        transientState.value = current.copy(
+            homeIronAmountInput = normalized,
+            homeAmountInput = if (combined > 0L) combined.toString() else "",
+        )
+    }
+
+    fun updateHomeScrapAmount(value: String) {
+        val normalized = FormatUtils.convertArabicDigitsToLatin(value)
+            .filter { it in '0'..'9' }
+            .take(12)
+        val current = transientState.value
+        val combined = FormatUtils.parseNonNegativeIqd(current.homeIronAmountInput) +
+            FormatUtils.parseNonNegativeIqd(normalized)
+        transientState.value = current.copy(
+            homeScrapAmountInput = normalized,
+            homeAmountInput = if (combined > 0L) combined.toString() else "",
+        )
+    }
+
     fun updateHomeNote(value: String) {
         transientState.value = transientState.value.copy(homeNoteInput = value)
     }
@@ -648,10 +689,31 @@ class MainViewModel(
             _events.tryEmit(UiEvent.ShowMessage("لا توجد ساحة مخصصة لتسجيل المصروف", isError = true))
             return
         }
-        val amount = FormatUtils.parsePositiveIqd(state.homeAmountInput)
-        if (amount == null) {
+        val ironTotal = state.ironTotalIqd
+        val scrapTotal = state.scrapTotalIqd
+        val receiptsTotal = state.receiptsGrandTotalIqd
+        val amount = if (receiptsTotal > 0L) {
+            receiptsTotal
+        } else {
+            FormatUtils.parsePositiveIqd(state.homeAmountInput)
+        }
+        if (amount == null || amount < 1L) {
             _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", isError = true))
             return
+        }
+        val breakdownParts = buildList {
+            if (ironTotal > 0L) add("الحديد: ${FormatUtils.formatIqd(ironTotal)}")
+            if (scrapTotal > 0L) add("العتيك: ${FormatUtils.formatIqd(scrapTotal)}")
+        }
+        val combinedNote = buildString {
+            if (breakdownParts.isNotEmpty()) {
+                append(breakdownParts.joinToString(" • "))
+            }
+            val userNote = state.homeNoteInput.trim()
+            if (userNote.isNotEmpty()) {
+                if (isNotEmpty()) append(" • ")
+                append(userNote)
+            }
         }
         viewModelScope.launch {
             transientState.value = transientState.value.copy(isBusy = true)
@@ -661,13 +723,15 @@ class MainViewModel(
                     selectedYardId = yard.id,
                     category = state.selectedHomeCategory,
                     amountIqd = amount,
-                    noteRaw = state.homeNoteInput,
+                    noteRaw = combinedNote,
                 )
             ) {
                 is RepoResult.Success -> {
                     transientState.value = transientState.value.copy(
                         isBusy = false,
                         homeAmountInput = "",
+                        homeIronAmountInput = "",
+                        homeScrapAmountInput = "",
                         homeNoteInput = "",
                     )
                     _events.tryEmit(

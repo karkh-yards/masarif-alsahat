@@ -57,4 +57,10 @@
     <string name="cd_back">رجوع</string>
     <string name="cd_toggle_password">إظهار أو إخفاء كلمة السر</string>
     <string name="cd_logout">تسجيل الخروج</string>
+    <string name="receipts_totals_title">مجموع وصولات</string>
+    <string name="iron_amounts_label">مبالغ الحديد</string>
+    <string name="scrap_amounts_label">مبالغ العتيك</string>
+    <string name="iron_total_format">مجموع الحديد: %1$s د.ع</string>
+    <string name="scrap_total_format">مجموع العتيك: %1$s د.ع</string>
+    <string name="receipts_grand_total_format">مجموع وصولات الكلي: %1$s د.ع</string>
 </resources>

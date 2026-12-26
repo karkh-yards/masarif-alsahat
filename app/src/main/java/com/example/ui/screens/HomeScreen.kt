@@ -71,6 +71,7 @@ import com.example.ui.YardExpensesUiState
 import com.example.ui.components.AppLogoBadge
 import com.example.ui.components.CategorySelectorGrid
 import com.example.ui.components.PillBadge
+import com.example.ui.components.ReceiptsTotalsSection
 import com.example.ui.components.SoftCircleIconButton
 import com.example.ui.components.tableTitle
 import com.example.ui.theme.UnreadBadgeRed
@@ -97,6 +98,8 @@ fun HomeScreen(
     onSelectCategory: (ExpenseCategory) -> Unit,
     onOpenCategoryTable: (ExpenseCategory) -> Unit,
     onAmountChange: (String) -> Unit,
+    onIronAmountChange: (String) -> Unit,
+    onScrapAmountChange: (String) -> Unit,
     onNoteChange: (String) -> Unit,
     onSaveExpense: () -> Unit,
 ) {
@@ -628,49 +631,16 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            // Section: المبلغ
-            Text(
-                text = stringResource(R.string.amount_label),
+            // Section: مجموع وصولات (مبالغ الحديد + مبالغ العتيك + مجموع وصولات الكلي)
+            ReceiptsTotalsSection(
+                ironAmountInput = uiState.homeIronAmountInput,
+                scrapAmountInput = uiState.homeScrapAmountInput,
+                ironTotalIqd = uiState.ironTotalIqd,
+                scrapTotalIqd = uiState.scrapTotalIqd,
+                grandTotalIqd = uiState.receiptsGrandTotalIqd,
+                onIronAmountChange = onIronAmountChange,
+                onScrapAmountChange = onScrapAmountChange,
                 modifier = Modifier.padding(horizontal = 16.dp),
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-
-            OutlinedTextField(
-                value = uiState.homeAmountInput,
-                onValueChange = onAmountChange,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .testTag("amount_input"),
-                placeholder = {
-                    Text(
-                        text = stringResource(R.string.amount_hint),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    )
-                },
-                trailingIcon = {
-                    Text(
-                        text = stringResource(R.string.currency_iqd),
-                        modifier = Modifier.padding(end = 14.dp, start = 6.dp),
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                textStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                ),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Number,
-                    imeAction = ImeAction.Next,
-                ),
             )
 
             Spacer(modifier = Modifier.height(18.dp))

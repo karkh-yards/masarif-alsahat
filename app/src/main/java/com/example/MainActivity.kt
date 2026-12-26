@@ -273,6 +273,8 @@ private fun AuthenticatedYardExpensesApp(
                         onSelectCategory = viewModel::selectHomeCategory,
                         onOpenCategoryTable = viewModel::openCategoryTable,
                         onAmountChange = viewModel::updateHomeAmount,
+                        onIronAmountChange = viewModel::updateHomeIronAmount,
+                        onScrapAmountChange = viewModel::updateHomeScrapAmount,
                         onNoteChange = viewModel::updateHomeNote,
                         onSaveExpense = viewModel::saveExpense,
                     )

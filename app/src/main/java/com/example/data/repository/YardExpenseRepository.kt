@@ -28,11 +28,11 @@ import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -63,6 +63,7 @@ class YardExpenseRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seedMutex = Mutex()
 
+    // Strictly empty before a valid username/password login succeeds
     private val _expensesFlow = MutableStateFlow<List<ExpenseEntity>>(emptyList())
     val expensesFlow: Flow<List<ExpenseEntity>> = _expensesFlow.asStateFlow()
 
@@ -82,39 +83,23 @@ class YardExpenseRepository(
     val workersFlow: Flow<List<UserEntity>> = userDao.observeWorkers()
     val sessionFlow: Flow<SessionEntity?> = sessionDao.observeSession()
 
-    private var activeListenerUid: String? = null
+    private var activeSessionScopeKey: String? = null
+    private var localExpensesCache: List<ExpenseEntity> = emptyList()
+    private var remoteExpensesCache: List<ExpenseEntity> = emptyList()
+    private var localReceivedCache: List<ReceivedAmountEntity> = emptyList()
+    private var remoteReceivedCache: List<ReceivedAmountEntity> = emptyList()
+    private var localNotificationsCache: List<NotificationEntity> = emptyList()
+    private var remoteNotificationsCache: List<NotificationEntity> = emptyList()
+
+    private var expensesRoomJob: Job? = null
+    private var receivedRoomJob: Job? = null
+    private var notificationsRoomJob: Job? = null
+    private var yardsRoomJob: Job? = null
+
     private var expensesListener: ListenerRegistration? = null
     private var receivedListener: ListenerRegistration? = null
     private var notificationsListener: ListenerRegistration? = null
     private var yardsListener: ListenerRegistration? = null
-
-    init {
-        repoScope.launch {
-            try {
-                val initialYards = yardDao.getAllYards()
-                if (initialYards.isNotEmpty()) {
-                    _yardsFlow.value = initialYards
-                }
-                val initialExpenses = expenseDao.observeAllExpenses().firstOrNull() ?: emptyList()
-                if (initialExpenses.isNotEmpty()) {
-                    _expensesFlow.value = initialExpenses
-                }
-                val initialReceived = receivedAmountDao.observeAllReceivedAmounts().firstOrNull() ?: emptyList()
-                if (initialReceived.isNotEmpty()) {
-                    _receivedAmountsFlow.value = initialReceived
-                }
-                val initialNotifs = notificationDao.observeAllNotifications().firstOrNull() ?: emptyList()
-                if (initialNotifs.isNotEmpty()) {
-                    _notificationsFlow.value = initialNotifs
-                    _unreadNotificationCountFlow.value = initialNotifs.count { !it.isRead }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w("YardExpenseRepository", "Local DB pre-fill skipped: ${e.message}")
-            }
-        }
-    }
 
     private fun requireUserId(): String {
         val uid = auth.currentUser?.uid
@@ -124,27 +109,134 @@ class YardExpenseRepository(
         return uid
     }
 
+    private fun publishMergedExpenses(localUser: UserEntity) {
+        val mergedById = LinkedHashMap<Long, ExpenseEntity>()
+        localExpensesCache.forEach { mergedById[it.id] = it }
+        remoteExpensesCache.forEach { mergedById[it.id] = it }
+        val filtered = if (localUser.isManager) {
+            mergedById.values.toList()
+        } else {
+            val yardId = localUser.assignedYardId
+            if (yardId == null) emptyList() else mergedById.values.filter { it.yardId == yardId }
+        }
+        _expensesFlow.value = filtered.sortedByDescending { it.createdAt }
+    }
+
+    private fun publishMergedReceived(localUser: UserEntity) {
+        val mergedById = LinkedHashMap<Long, ReceivedAmountEntity>()
+        localReceivedCache.forEach { mergedById[it.id] = it }
+        remoteReceivedCache.forEach { mergedById[it.id] = it }
+        val filtered = if (localUser.isManager) {
+            mergedById.values.toList()
+        } else {
+            val yardId = localUser.assignedYardId
+            if (yardId == null) emptyList() else mergedById.values.filter { it.yardId == yardId }
+        }
+        _receivedAmountsFlow.value = filtered.sortedByDescending { it.createdAt }
+    }
+
+    private fun publishMergedNotifications(localUser: UserEntity) {
+        if (!localUser.isManager) {
+            _notificationsFlow.value = emptyList()
+            _unreadNotificationCountFlow.value = 0
+            return
+        }
+        val mergedById = LinkedHashMap<Long, NotificationEntity>()
+        localNotificationsCache.forEach { mergedById[it.id] = it }
+        remoteNotificationsCache.forEach { mergedById[it.id] = it }
+        val sorted = mergedById.values.sortedByDescending { it.createdAt }
+        _notificationsFlow.value = sorted
+        _unreadNotificationCountFlow.value = sorted.count { !it.isRead }
+    }
+
     /**
-     * Attaches auth-gated Firestore real-time snapshot listeners for the signed-in user.
-     * Queries are strictly aligned with firestore.rules:
-     * - Bootstrapped manager sees all records.
-     * - Standard users query strictly with whereEqualTo("ownerUid", uid).
+     * Attaches strictly scoped Room + Firestore listeners for the authenticated app account.
+     * - Manager sees all yards and all legacy/unassigned expenses so they can assign them to yards.
+     * - Yard account strictly sees ONLY records belonging to its assignedYardId at BOTH DAO and Firestore query levels.
      */
-    fun startListening(firebaseUser: FirebaseUser) {
+    fun activateSessionForUser(localUser: UserEntity, firebaseUser: FirebaseUser?) {
+        val scopeKey = "${firebaseUser?.uid ?: "local"}:${localUser.id}:${localUser.role}:${localUser.assignedYardId}"
+        if (activeSessionScopeKey == scopeKey && expensesRoomJob != null) return
+        stopListening(clearData = false)
+        activeSessionScopeKey = scopeKey
+
+        localExpensesCache = emptyList()
+        remoteExpensesCache = emptyList()
+        localReceivedCache = emptyList()
+        remoteReceivedCache = emptyList()
+        localNotificationsCache = emptyList()
+        remoteNotificationsCache = emptyList()
+
+        // Room DB-level scoped observation
+        yardsRoomJob = repoScope.launch {
+            yardDao.observeAllYards().collect { localYards ->
+                if (localYards.isNotEmpty()) {
+                    _yardsFlow.value = localYards
+                }
+            }
+        }
+
+        if (localUser.isManager) {
+            expensesRoomJob = repoScope.launch {
+                expenseDao.observeAllExpenses().collect { list ->
+                    localExpensesCache = list
+                    publishMergedExpenses(localUser)
+                }
+            }
+            receivedRoomJob = repoScope.launch {
+                receivedAmountDao.observeAllReceivedAmounts().collect { list ->
+                    localReceivedCache = list
+                    publishMergedReceived(localUser)
+                }
+            }
+            notificationsRoomJob = repoScope.launch {
+                notificationDao.observeAllNotifications().collect { list ->
+                    localNotificationsCache = list
+                    publishMergedNotifications(localUser)
+                }
+            }
+        } else {
+            val yardId = localUser.assignedYardId
+            if (yardId != null) {
+                expensesRoomJob = repoScope.launch {
+                    expenseDao.observeExpensesForYard(yardId).collect { list ->
+                        localExpensesCache = list
+                        publishMergedExpenses(localUser)
+                    }
+                }
+                receivedRoomJob = repoScope.launch {
+                    receivedAmountDao.observeReceivedAmountsForYard(yardId).collect { list ->
+                        localReceivedCache = list
+                        publishMergedReceived(localUser)
+                    }
+                }
+            } else {
+                _expensesFlow.value = emptyList()
+                _receivedAmountsFlow.value = emptyList()
+            }
+            _notificationsFlow.value = emptyList()
+            _unreadNotificationCountFlow.value = 0
+        }
+
+        if (firebaseUser == null) return
         val uid = firebaseUser.uid
         if (uid.isBlank()) return
-        if (activeListenerUid == uid && expensesListener != null) return
-        stopListening()
-        activeListenerUid = uid
+        val isCloudManager = FirebaseService.isBootstrappedManager(firebaseUser)
 
-        val isManager = FirebaseService.isBootstrappedManager(firebaseUser)
-
-        val expensesQuery = if (isManager) {
-            firestore.collection("expenses")
-        } else {
-            firestore.collection("expenses").whereEqualTo("ownerUid", uid)
+        // Firestore query-level scoped listeners aligned with firestore.rules
+        val expensesQuery = when {
+            localUser.isManager && isCloudManager -> firestore.collection("expenses")
+            localUser.isManager -> firestore.collection("expenses").whereEqualTo("ownerUid", uid)
+            localUser.assignedYardId != null && isCloudManager ->
+                firestore.collection("expenses").whereEqualTo("yardId", localUser.assignedYardId)
+            localUser.assignedYardId != null ->
+                firestore.collection("expenses")
+                    .whereEqualTo("ownerUid", uid)
+                    .whereEqualTo("yardId", localUser.assignedYardId)
+            else -> null
         }
-        expensesListener = expensesQuery.addSnapshotListener { snapshot, error ->
+
+        expensesListener = expensesQuery?.addSnapshotListener { snapshot, error ->
             if (error != null) {
                 if (auth.currentUser?.uid == uid) {
                     FirebaseService.handleFirestoreError(error, OperationType.LIST, "expenses")
@@ -152,19 +244,25 @@ class YardExpenseRepository(
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                val parsed = snapshot.documents
+                remoteExpensesCache = snapshot.documents
                     .mapNotNull { FirebaseService.docToExpense(it) }
-                    .sortedByDescending { it.createdAt }
-                _expensesFlow.value = parsed
+                publishMergedExpenses(localUser)
             }
         }
 
-        val receivedQuery = if (isManager) {
-            firestore.collection("received_amounts")
-        } else {
-            firestore.collection("received_amounts").whereEqualTo("ownerUid", uid)
+        val receivedQuery = when {
+            localUser.isManager && isCloudManager -> firestore.collection("received_amounts")
+            localUser.isManager -> firestore.collection("received_amounts").whereEqualTo("ownerUid", uid)
+            localUser.assignedYardId != null && isCloudManager ->
+                firestore.collection("received_amounts").whereEqualTo("yardId", localUser.assignedYardId)
+            localUser.assignedYardId != null ->
+                firestore.collection("received_amounts")
+                    .whereEqualTo("ownerUid", uid)
+                    .whereEqualTo("yardId", localUser.assignedYardId)
+            else -> null
         }
-        receivedListener = receivedQuery.addSnapshotListener { snapshot, error ->
+
+        receivedListener = receivedQuery?.addSnapshotListener { snapshot, error ->
             if (error != null) {
                 if (auth.currentUser?.uid == uid) {
                     FirebaseService.handleFirestoreError(error, OperationType.LIST, "received_amounts")
@@ -172,35 +270,34 @@ class YardExpenseRepository(
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                val parsed = snapshot.documents
+                remoteReceivedCache = snapshot.documents
                     .mapNotNull { FirebaseService.docToReceivedAmount(it) }
-                    .sortedByDescending { it.createdAt }
-                _receivedAmountsFlow.value = parsed
+                publishMergedReceived(localUser)
             }
         }
 
-        val notificationsQuery = if (isManager) {
-            firestore.collection("notifications")
-        } else {
-            firestore.collection("notifications").whereEqualTo("ownerUid", uid)
-        }
-        notificationsListener = notificationsQuery.addSnapshotListener { snapshot, error ->
-            if (error != null) {
-                if (auth.currentUser?.uid == uid) {
-                    FirebaseService.handleFirestoreError(error, OperationType.LIST, "notifications")
+        if (localUser.isManager) {
+            val notificationsQuery = if (isCloudManager) {
+                firestore.collection("notifications")
+            } else {
+                firestore.collection("notifications").whereEqualTo("ownerUid", uid)
+            }
+            notificationsListener = notificationsQuery.addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    if (auth.currentUser?.uid == uid) {
+                        FirebaseService.handleFirestoreError(error, OperationType.LIST, "notifications")
+                    }
+                    return@addSnapshotListener
                 }
-                return@addSnapshotListener
-            }
-            if (snapshot != null) {
-                val parsed = snapshot.documents
-                    .mapNotNull { FirebaseService.docToNotification(it) }
-                    .sortedByDescending { it.createdAt }
-                _notificationsFlow.value = parsed
-                _unreadNotificationCountFlow.value = parsed.count { !it.isRead }
+                if (snapshot != null) {
+                    remoteNotificationsCache = snapshot.documents
+                        .mapNotNull { FirebaseService.docToNotification(it) }
+                    publishMergedNotifications(localUser)
+                }
             }
         }
 
-        val yardsQuery = if (isManager) {
+        val yardsQuery = if (isCloudManager) {
             firestore.collection("yards")
         } else {
             firestore.collection("yards").whereEqualTo("ownerUid", uid)
@@ -223,7 +320,16 @@ class YardExpenseRepository(
         }
     }
 
-    fun stopListening() {
+    fun stopListening(clearData: Boolean = true) {
+        expensesRoomJob?.cancel()
+        expensesRoomJob = null
+        receivedRoomJob?.cancel()
+        receivedRoomJob = null
+        notificationsRoomJob?.cancel()
+        notificationsRoomJob = null
+        yardsRoomJob?.cancel()
+        yardsRoomJob = null
+
         expensesListener?.remove()
         expensesListener = null
         receivedListener?.remove()
@@ -232,12 +338,24 @@ class YardExpenseRepository(
         notificationsListener = null
         yardsListener?.remove()
         yardsListener = null
-        activeListenerUid = null
+        activeSessionScopeKey = null
+
+        if (clearData) {
+            localExpensesCache = emptyList()
+            remoteExpensesCache = emptyList()
+            localReceivedCache = emptyList()
+            remoteReceivedCache = emptyList()
+            localNotificationsCache = emptyList()
+            remoteNotificationsCache = emptyList()
+            _expensesFlow.value = emptyList()
+            _receivedAmountsFlow.value = emptyList()
+            _notificationsFlow.value = emptyList()
+            _unreadNotificationCountFlow.value = 0
+        }
     }
 
     /**
-     * Ensures the 4 core local yards and default local directory exist for UI display.
-     * When the bootstrapped manager signs in, syncs those 4 default yards to Firestore if empty.
+     * Ensures the 4 core yards and hashed-password default accounts exist without exposing plaintext passwords.
      */
     suspend fun ensureSeeded(firebaseUser: FirebaseUser? = auth.currentUser) {
         seedMutex.withLock {
@@ -249,11 +367,19 @@ class YardExpenseRepository(
                     val alexId = yardDao.insertYard(YardEntity(name = "ساحة الإسكندرية"))
 
                     insertSeedUser("خضير", "خضير", "07701234567", DEFAULT_INITIAL_PASSWORD, UserRole.MANAGER, null)
+                    insertSeedUser("المدير التنفيذي", "executive", "executive", DEFAULT_INITIAL_PASSWORD, UserRole.EXECUTIVE_MANAGER, null)
                     insertSeedUser("أبو حيدر", "أبو حيدر", "07701111111", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, intlId)
                     insertSeedUser("كاظم", "كاظم", "07702222222", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, internalId)
                     insertSeedUser("جاسم", "جاسم", "07704444444", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, indId)
                     insertSeedUser("صادق", "صادق", "07703333333", DEFAULT_INITIAL_PASSWORD, UserRole.WORKER, alexId)
                 }
+            }
+
+            // Safe backfill for existing databases so both General & Executive Managers exist without touching old data
+            if (userDao.countByRole(UserRole.EXECUTIVE_MANAGER.name) == 0 &&
+                userDao.findByUsernameOrPhone("executive") == null
+            ) {
+                insertSeedUser("المدير التنفيذي", "executive", "executive", DEFAULT_INITIAL_PASSWORD, UserRole.EXECUTIVE_MANAGER, null)
             }
 
             if (_yardsFlow.value.isEmpty()) {
@@ -264,14 +390,7 @@ class YardExpenseRepository(
                 try {
                     val yardsSnapshot = firestore.collection("yards").limit(1).get().await()
                     if (yardsSnapshot.isEmpty) {
-                        val defaultYards = yardDao.getAllYards().ifEmpty {
-                            listOf(
-                                YardEntity(id = 1L, name = "ساحة الدولي"),
-                                YardEntity(id = 2L, name = "ساحة الداخلي"),
-                                YardEntity(id = 3L, name = "ساحة الصناعي"),
-                                YardEntity(id = 4L, name = "ساحة الإسكندرية"),
-                            )
-                        }
+                        val defaultYards = yardDao.getAllYards()
                         val uid = firebaseUser.uid
                         for (yard in defaultYards) {
                             val payload = mapOf(
@@ -311,15 +430,17 @@ class YardExpenseRepository(
                 passwordSalt = hashed.salt,
                 role = role.name,
                 assignedYardId = yardId,
+                isActive = true,
             ),
         )
     }
 
     /**
-     * Synchronizes the authenticated Google user into Firestore /users/{uid}
-     * and local Room session state so all existing screens work unchanged.
+     * Prepares the cloud Google user profile and seeds local accounts.
+     * IMPORTANT: Does NOT bypass the username/password login screen — returns any already-saved
+     * active session user if present, or null so the user MUST enter username and password first.
      */
-    suspend fun syncGoogleUserSession(firebaseUser: FirebaseUser): RepoResult<UserEntity> {
+    suspend fun prepareCloudContext(firebaseUser: FirebaseUser): RepoResult<UserEntity?> {
         return try {
             val uid = firebaseUser.uid
             require(uid.isNotBlank()) { "Authenticated UID is blank" }
@@ -361,43 +482,17 @@ class YardExpenseRepository(
 
             ensureSeeded(firebaseUser)
 
-            val localUser = if (isManager) {
-                userDao.findByUsernameOrPhone("خضير") ?: run {
-                    val hashed = PasswordHasher.hashPassword(DEFAULT_INITIAL_PASSWORD)
-                    val newUser = UserEntity(
-                        fullName = displayName,
-                        username = displayName,
-                        phone = email ?: uid.take(12),
-                        passwordHash = hashed.hash,
-                        passwordSalt = hashed.salt,
-                        role = UserRole.MANAGER.name,
-                        assignedYardId = null,
-                    )
-                    val id = userDao.insertUser(newUser)
-                    newUser.copy(id = id)
-                }
+            val existingSession = sessionDao.getSession()
+            val activeUser = existingSession?.let { userDao.getUserById(it.loggedInUserId) }
+            if (activeUser != null && activeUser.isActive) {
+                activateSessionForUser(activeUser, firebaseUser)
+                RepoResult.Success(activeUser)
             } else {
-                val key = (email ?: uid).take(50)
-                userDao.findByUsernameOrPhone(key) ?: userDao.findByUsernameOrPhone(displayName) ?: run {
-                    val firstYardId = yardDao.getAllYards().firstOrNull()?.id ?: 1L
-                    val hashed = PasswordHasher.hashPassword(DEFAULT_INITIAL_PASSWORD)
-                    val newUser = UserEntity(
-                        fullName = displayName,
-                        username = key,
-                        phone = key,
-                        passwordHash = hashed.hash,
-                        passwordSalt = hashed.salt,
-                        role = UserRole.WORKER.name,
-                        assignedYardId = firstYardId,
-                    )
-                    val id = userDao.insertUser(newUser)
-                    newUser.copy(id = id)
-                }
+                // Force explicit username/password login; ensure zero data is visible
+                sessionDao.clearSession()
+                stopListening(clearData = true)
+                RepoResult.Success(null)
             }
-
-            sessionDao.saveSession(SessionEntity(loggedInUserId = localUser.id))
-            startListening(firebaseUser)
-            RepoResult.Success(localUser)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -406,9 +501,58 @@ class YardExpenseRepository(
         }
     }
 
+    /**
+     * Authenticates a General Manager or Yard account using username/phone and PBKDF2-verified password.
+     * Password check runs before checking isActive to avoid account enumeration.
+     */
+    suspend fun loginWithCredentials(
+        usernameRaw: String,
+        passwordRaw: String,
+        firebaseUser: FirebaseUser? = auth.currentUser,
+    ): RepoResult<UserEntity> {
+        val identifier = FormatUtils.convertArabicDigitsToLatin(usernameRaw.trim())
+        val password = FormatUtils.convertArabicDigitsToLatin(passwordRaw)
+
+        if (identifier.isBlank() || password.isBlank()) {
+            return RepoResult.Error(INVALID_CREDENTIALS_MESSAGE)
+        }
+
+        ensureSeeded(firebaseUser)
+
+        val user = userDao.findByUsernameOrPhone(identifier)
+            ?: return RepoResult.Error(INVALID_CREDENTIALS_MESSAGE)
+
+        val passwordValid = PasswordHasher.verifyPassword(
+            password = password,
+            expectedHash = user.passwordHash,
+            salt = user.passwordSalt,
+        )
+        if (!passwordValid) {
+            return RepoResult.Error(INVALID_CREDENTIALS_MESSAGE)
+        }
+
+        if (!user.isActive) {
+            return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        }
+
+        if (!user.isManager && user.assignedYardId == null) {
+            return RepoResult.Error("هذا الحساب غير مرتبط بأي ساحة حالياً، تواصل مع المدير")
+        }
+
+        sessionDao.saveSession(SessionEntity(loggedInUserId = user.id))
+        activateSessionForUser(user, firebaseUser)
+        return RepoResult.Success(user)
+    }
+
     suspend fun clearLocalSession() {
-        stopListening()
+        stopListening(clearData = true)
         sessionDao.clearSession()
+    }
+
+    private suspend fun requireActiveActor(actor: UserEntity): UserEntity? {
+        val fresh = userDao.getUserById(actor.id) ?: return null
+        if (!fresh.isActive) return null
+        return fresh
     }
 
     suspend fun recordExpense(
@@ -418,6 +562,9 @@ class YardExpenseRepository(
         amountIqd: Long,
         noteRaw: String,
     ): RepoResult<Long> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+
         if (amountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
@@ -427,10 +574,11 @@ class YardExpenseRepository(
             return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
         }
 
-        val targetYardId = if (actor.isManager) {
+        // Non-manager yard accounts are strictly locked to their assignedYardId
+        val targetYardId = if (activeActor.isManager) {
             selectedYardId
         } else {
-            actor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
 
         val yard = yardDao.getYardById(targetYardId)
@@ -444,9 +592,9 @@ class YardExpenseRepository(
             val id = expenseDao.insertExpense(
                 ExpenseEntity(
                     yardId = yard.id,
-                    userId = actor.id,
+                    userId = activeActor.id,
                     yardNameSnapshot = yard.name,
-                    userNameSnapshot = actor.fullName,
+                    userNameSnapshot = activeActor.fullName,
                     category = category.name,
                     amountIqd = amountIqd,
                     note = note,
@@ -461,7 +609,7 @@ class YardExpenseRepository(
                 NotificationEntity(
                     yardId = yard.id,
                     yardName = yard.name,
-                    userName = actor.fullName,
+                    userName = activeActor.fullName,
                     category = category.name,
                     amountIqd = amountIqd,
                     note = note,
@@ -478,9 +626,9 @@ class YardExpenseRepository(
                 "ownerUid" to uid,
                 "numericId" to expenseId,
                 "yardId" to yard.id,
-                "userId" to actor.id,
+                "userId" to activeActor.id,
                 "yardNameSnapshot" to yard.name.take(100),
-                "userNameSnapshot" to actor.fullName.take(100),
+                "userNameSnapshot" to activeActor.fullName.take(100),
                 "category" to category.name,
                 "amountIqd" to amountIqd,
                 "note" to note,
@@ -495,7 +643,7 @@ class YardExpenseRepository(
                 "numericId" to expenseId,
                 "yardId" to yard.id,
                 "yardName" to yard.name.take(100),
-                "userName" to actor.fullName.take(100),
+                "userName" to activeActor.fullName.take(100),
                 "category" to category.name,
                 "amountIqd" to amountIqd,
                 "note" to note,
@@ -519,7 +667,11 @@ class YardExpenseRepository(
         newCategory: ExpenseCategory,
         newAmountIqd: Long,
         newNoteRaw: String,
+        newYardId: Long? = null,
     ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+
         if (newAmountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
@@ -529,26 +681,56 @@ class YardExpenseRepository(
             return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
         }
 
-        val existing = expenseDao.getExpenseById(expenseId)
-            ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
-            ?: return RepoResult.Error("المصروف غير موجود")
-
-        if (!actor.isManager && (existing.userId != actor.id || existing.userNameSnapshot != actor.fullName)) {
-            return RepoResult.Error("لا يمكنك تعديل مصروف يخص موظفاً آخر")
-        }
+        // Database-level scoping for yard accounts
+        val existing = if (activeActor.isManager) {
+            expenseDao.getExpenseById(expenseId)
+                ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
+        } else {
+            val yardId = activeActor.assignedYardId
+                ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            expenseDao.getExpenseByIdAndYard(expenseId, yardId)
+        } ?: return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
 
         val cleanNote = newNoteRaw.trim().take(500)
         val now = System.currentTimeMillis()
-        database.withTransaction {
-            expenseDao.updateExpense(
-                existing.copy(
+
+        val reassignedYard = if (activeActor.isManager && newYardId != null && newYardId != existing.yardId) {
+            yardDao.getYardById(newYardId)
+                ?: _yardsFlow.value.firstOrNull { it.id == newYardId }
+                ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+        } else {
+            null
+        }
+
+        val updatedRows = database.withTransaction {
+            val count = if (activeActor.isManager) {
+                expenseDao.updateExpense(
+                    existing.copy(
+                        yardId = reassignedYard?.id ?: existing.yardId,
+                        yardNameSnapshot = reassignedYard?.name ?: existing.yardNameSnapshot,
+                        category = newCategory.name,
+                        amountIqd = newAmountIqd,
+                        note = cleanNote,
+                        // Editing any audited expense automatically clears its audit badge until re-audited
+                        isAudited = false,
+                        auditedByName = null,
+                        auditedAt = null,
+                        updatedAt = now,
+                    ),
+                )
+                1
+            } else {
+                val yardId = activeActor.assignedYardId ?: return@withTransaction 0
+                expenseDao.updateExpenseForYard(
+                    id = existing.id,
+                    yardId = yardId,
                     category = newCategory.name,
                     amountIqd = newAmountIqd,
                     note = cleanNote,
                     updatedAt = now,
-                ),
-            )
-            if (!actor.isManager) {
+                )
+            }
+            if (count > 0 && !activeActor.isManager) {
                 val editDetails = buildString {
                     append("تعديل مصروف")
                     if (existing.amountIqd != newAmountIqd) {
@@ -560,7 +742,7 @@ class YardExpenseRepository(
                     NotificationEntity(
                         yardId = existing.yardId,
                         yardName = existing.yardNameSnapshot,
-                        userName = actor.fullName,
+                        userName = activeActor.fullName,
                         category = newCategory.name,
                         amountIqd = newAmountIqd,
                         note = editDetails,
@@ -569,16 +751,30 @@ class YardExpenseRepository(
                     ),
                 )
             }
+            count
+        }
+
+        if (updatedRows == 0) {
+            return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
         }
 
         val docPath = "expenses/$expenseId"
         return try {
-            val updates = mapOf<String, Any>(
-                "category" to newCategory.name,
-                "amountIqd" to newAmountIqd,
-                "note" to cleanNote,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
+            val updates = buildMap<String, Any> {
+                put("category", newCategory.name)
+                put("amountIqd", newAmountIqd)
+                put("note", cleanNote)
+                if (reassignedYard != null) {
+                    put("yardId", reassignedYard.id)
+                    put("yardNameSnapshot", reassignedYard.name.take(100))
+                }
+                if (existing.isAudited) {
+                    put("audited", false)
+                    put("auditedByName", FieldValue.delete())
+                    put("auditedAt", FieldValue.delete())
+                }
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
             firestore.collection("expenses").document(expenseId.toString()).update(updates).await()
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
@@ -589,14 +785,65 @@ class YardExpenseRepository(
         }
     }
 
-    suspend fun deleteExpense(actor: UserEntity, expense: ExpenseEntity): RepoResult<Unit> {
-        if (!actor.isManager) {
-            return RepoResult.Error("الحذف مسموح للمدير فقط")
+    suspend fun reassignExpenseYard(
+        actor: UserEntity,
+        expenseId: Long,
+        targetYardId: Long,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("نقل المصاريف بين الساحات متاح للمدير فقط")
         }
-        val docPath = "expenses/${expense.id}"
+        val yard = yardDao.getYardById(targetYardId)
+            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
+            ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+        val now = System.currentTimeMillis()
+        val existing = expenseDao.getExpenseById(expenseId)
+        val updated = expenseDao.assignExpenseToYard(expenseId, yard.id, yard.name, now)
+        if (updated == 0) {
+            return RepoResult.Error("المصروف غير موجود")
+        }
         return try {
             requireUserId()
-            expenseDao.deleteExpense(expense)
+            val updates = buildMap<String, Any> {
+                put("yardId", yard.id)
+                put("yardNameSnapshot", yard.name.take(100))
+                if (existing?.isAudited == true) {
+                    put("audited", false)
+                    put("auditedByName", FieldValue.delete())
+                    put("auditedAt", FieldValue.delete())
+                }
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            firestore.collection("expenses").document(expenseId.toString()).update(updates).await()
+            RepoResult.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$expenseId")
+            RepoResult.Error("تم النقل محلياً وتعذرت المزامنة على الخادم")
+        }
+    }
+
+    suspend fun deleteExpense(actor: UserEntity, expense: ExpenseEntity): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+
+        val docPath = "expenses/${expense.id}"
+        return try {
+            // Database-level ownership enforcement: yard accounts can ONLY delete their own yard's expense
+            if (activeActor.isManager) {
+                expenseDao.deleteExpense(expense)
+            } else {
+                val yardId = activeActor.assignedYardId
+                    ?: return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
+                val deletedRows = expenseDao.deleteExpenseByIdAndYard(expense.id, yardId)
+                if (deletedRows == 0) {
+                    return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
+                }
+            }
+            requireUserId()
             firestore.collection("expenses").document(expense.id.toString()).delete().await()
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
@@ -612,11 +859,13 @@ class YardExpenseRepository(
         expenseId: Long,
         audited: Boolean,
     ): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
         val now = System.currentTimeMillis()
-        val auditorName = if (audited) actor.fullName.take(100) else null
+        val auditorName = if (audited) activeActor.fullName.take(100) else null
         expenseDao.setAuditStatus(
             id = expenseId,
             audited = audited,
@@ -655,6 +904,8 @@ class YardExpenseRepository(
         amountIqd: Long,
         noteRaw: String,
     ): RepoResult<Long> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
         if (amountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
@@ -664,10 +915,10 @@ class YardExpenseRepository(
             return RepoResult.Error("يرجى تسجيل الدخول بحساب Google أولاً")
         }
 
-        val targetYardId = if (actor.isManager) {
+        val targetYardId = if (activeActor.isManager) {
             selectedYardId
         } else {
-            actor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
         val yard = yardDao.getYardById(targetYardId)
             ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
@@ -679,9 +930,9 @@ class YardExpenseRepository(
             val id = receivedAmountDao.insertReceivedAmount(
                 ReceivedAmountEntity(
                     yardId = yard.id,
-                    userId = actor.id,
+                    userId = activeActor.id,
                     yardNameSnapshot = yard.name,
-                    userNameSnapshot = actor.fullName,
+                    userNameSnapshot = activeActor.fullName,
                     source = source.name,
                     amountIqd = amountIqd,
                     note = note,
@@ -691,7 +942,7 @@ class YardExpenseRepository(
                     createdAt = now,
                 ),
             )
-            if (!actor.isManager) {
+            if (!activeActor.isManager) {
                 val summaryNote = buildString {
                     append("مبلغ مستلم من ${source.arabicLabel}")
                     if (note.isNotBlank()) append(" • $note")
@@ -700,7 +951,7 @@ class YardExpenseRepository(
                     NotificationEntity(
                         yardId = yard.id,
                         yardName = yard.name,
-                        userName = actor.fullName,
+                        userName = activeActor.fullName,
                         category = ExpenseCategory.FOOD.name,
                         amountIqd = amountIqd,
                         note = summaryNote,
@@ -718,9 +969,9 @@ class YardExpenseRepository(
                 "ownerUid" to uid,
                 "numericId" to insertedId,
                 "yardId" to yard.id,
-                "userId" to actor.id,
+                "userId" to activeActor.id,
                 "yardNameSnapshot" to yard.name.take(100),
-                "userNameSnapshot" to actor.fullName.take(100),
+                "userNameSnapshot" to activeActor.fullName.take(100),
                 "source" to source.name,
                 "amountIqd" to amountIqd,
                 "note" to note,
@@ -743,11 +994,13 @@ class YardExpenseRepository(
         receivedId: Long,
         audited: Boolean,
     ): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
         val now = System.currentTimeMillis()
-        val auditorName = if (audited) actor.fullName.take(100) else null
+        val auditorName = if (audited) activeActor.fullName.take(100) else null
         receivedAmountDao.setReceivedAuditStatus(
             id = receivedId,
             audited = audited,
@@ -783,7 +1036,9 @@ class YardExpenseRepository(
         actor: UserEntity,
         entity: ReceivedAmountEntity,
     ): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("الحذف مسموح للمدير فقط")
         }
         val docPath = "received_amounts/${entity.id}"
@@ -845,7 +1100,9 @@ class YardExpenseRepository(
     }
 
     suspend fun addYard(actor: UserEntity, yardNameRaw: String): RepoResult<Long> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
         val name = yardNameRaw.trim().take(100)
@@ -879,7 +1136,9 @@ class YardExpenseRepository(
     }
 
     suspend fun deleteYard(actor: UserEntity, yard: YardEntity): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
         val allYards = yardDao.getAllYards()
@@ -903,24 +1162,94 @@ class YardExpenseRepository(
         }
     }
 
+    /**
+     * Creates a yard account specifying: yard name (reuses existing yard or creates new one),
+     * unique username, and PBKDF2-hashed password. Never stores plaintext passwords.
+     */
+    suspend fun createYardAccount(
+        actor: UserEntity,
+        yardNameRaw: String,
+        usernameRaw: String,
+        passwordRaw: String,
+        existingYardId: Long? = null,
+    ): RepoResult<Long> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
+        }
+        val yardName = yardNameRaw.trim().take(100)
+        val username = FormatUtils.convertArabicDigitsToLatin(usernameRaw.trim()).take(100)
+        val password = FormatUtils.convertArabicDigitsToLatin(passwordRaw)
+
+        if (existingYardId == null && yardName.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم الساحة")
+        }
+        if (username.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح (حرفين على الأقل)")
+        }
+        if (password.length < 4) {
+            return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
+        }
+
+        // Strict uniqueness check across ALL accounts (case-insensitive & trimmed)
+        if (userDao.findByUsernameIgnoreCase(username) != null ||
+            userDao.findByUsernameOrPhone(username) != null
+        ) {
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
+        }
+
+        val yard = if (existingYardId != null && existingYardId > 0L) {
+            yardDao.getYardById(existingYardId)
+                ?: _yardsFlow.value.firstOrNull { it.id == existingYardId }
+                ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+        } else {
+            val found = yardDao.getYardByName(yardName)
+            if (found != null) {
+                found
+            } else {
+                val createdId = yardDao.insertYard(YardEntity(name = yardName))
+                syncYardToFirestore(createdId, yardName)
+                YardEntity(id = createdId, name = yardName)
+            }
+        }
+
+        val hashed = PasswordHasher.hashPassword(password)
+        val newEntity = UserEntity(
+            fullName = yard.name,
+            username = username,
+            phone = username,
+            passwordHash = hashed.hash,
+            passwordSalt = hashed.salt,
+            role = UserRole.WORKER.name,
+            assignedYardId = yard.id,
+            isActive = true,
+        )
+        val newId = userDao.insertUser(newEntity)
+        syncAccountToFirestore(newEntity.copy(id = newId), isCreate = true)
+        return RepoResult.Success(newId)
+    }
+
     suspend fun addWorker(
         actor: UserEntity,
         fullNameRaw: String,
-        phoneRaw: String,
+        usernameOrPhoneRaw: String,
         passwordRaw: String,
         assignedYardId: Long,
     ): RepoResult<Long> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
-        val fullName = fullNameRaw.trim()
-        val phone = FormatUtils.convertArabicDigitsToLatin(phoneRaw.trim())
+        val fullName = fullNameRaw.trim().take(100)
+        val username = FormatUtils.convertArabicDigitsToLatin(usernameOrPhoneRaw.trim()).take(100)
         val password = FormatUtils.convertArabicDigitsToLatin(passwordRaw)
         if (fullName.length < 2) {
-            return RepoResult.Error("يرجى إدخال اسم العامل")
+            return RepoResult.Error("يرجى إدخال اسم الساحة أو المسؤول")
         }
-        if (phone.length < 4) {
-            return RepoResult.Error("يرجى إدخال رقم هاتف أو اسم دخول صحيح")
+        if (username.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح")
         }
         if (password.length < 4) {
             return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
@@ -929,24 +1258,25 @@ class YardExpenseRepository(
             ?: _yardsFlow.value.firstOrNull { it.id == assignedYardId }
             ?: return RepoResult.Error("الساحة المختارة غير موجودة")
 
-        if (userDao.findByUsernameOrPhone(fullName) != null ||
-            userDao.findByUsernameOrPhone(phone) != null
+        if (userDao.findByUsernameIgnoreCase(username) != null ||
+            userDao.findByUsernameOrPhone(username) != null
         ) {
-            return RepoResult.Error("اسم المستخدم أو رقم الهاتف مسجل مسبقاً")
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
         }
 
         val hashed = PasswordHasher.hashPassword(password)
-        val newId = userDao.insertUser(
-            UserEntity(
-                fullName = fullName,
-                username = fullName,
-                phone = phone,
-                passwordHash = hashed.hash,
-                passwordSalt = hashed.salt,
-                role = UserRole.WORKER.name,
-                assignedYardId = yard.id,
-            ),
+        val newEntity = UserEntity(
+            fullName = fullName,
+            username = username,
+            phone = username,
+            passwordHash = hashed.hash,
+            passwordSalt = hashed.salt,
+            role = UserRole.WORKER.name,
+            assignedYardId = yard.id,
+            isActive = true,
         )
+        val newId = userDao.insertUser(newEntity)
+        syncAccountToFirestore(newEntity.copy(id = newId), isCreate = true)
         return RepoResult.Success(newId)
     }
 
@@ -954,32 +1284,34 @@ class YardExpenseRepository(
         actor: UserEntity,
         worker: UserEntity,
         newFullNameRaw: String,
-        newPhoneRaw: String,
+        newUsernameRaw: String,
         newPasswordRaw: String,
         newYardId: Long,
     ): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
         if (worker.isManager) {
             return RepoResult.Error("لا يمكن تعديل صلاحيات المدير من هنا")
         }
-        val fullName = newFullNameRaw.trim()
-        val phone = FormatUtils.convertArabicDigitsToLatin(newPhoneRaw.trim())
+        val fullName = newFullNameRaw.trim().take(100)
+        val username = FormatUtils.convertArabicDigitsToLatin(newUsernameRaw.trim()).take(100)
         val password = FormatUtils.convertArabicDigitsToLatin(newPasswordRaw)
         if (fullName.length < 2) {
-            return RepoResult.Error("يرجى إدخال اسم العامل")
+            return RepoResult.Error("يرجى إدخال اسم الحساب")
         }
-        if (phone.length < 4) {
-            return RepoResult.Error("يرجى إدخال رقم هاتف أو اسم دخول صحيح")
+        if (username.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح")
         }
-        val existingByName = userDao.findByUsernameOrPhone(fullName)
-        if (existingByName != null && existingByName.id != worker.id) {
-            return RepoResult.Error("يوجد مستخدم آخر بهذا الاسم")
+        val existingByUsername = userDao.findByUsernameIgnoreCase(username)
+        if (existingByUsername != null && existingByUsername.id != worker.id) {
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
         }
-        val existingByPhone = userDao.findByUsernameOrPhone(phone)
+        val existingByPhone = userDao.findByUsernameOrPhone(username)
         if (existingByPhone != null && existingByPhone.id != worker.id) {
-            return RepoResult.Error("يوجد مستخدم آخر بهذا الرقم")
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
         }
         val hashed = if (password.isNotEmpty()) {
             if (password.length < 4) {
@@ -989,32 +1321,156 @@ class YardExpenseRepository(
         } else {
             null
         }
-        userDao.updateUser(
-            worker.copy(
-                fullName = fullName,
-                username = fullName,
-                phone = phone,
-                assignedYardId = newYardId,
-                passwordHash = hashed?.hash ?: worker.passwordHash,
-                passwordSalt = hashed?.salt ?: worker.passwordSalt,
-            ),
+        val updated = worker.copy(
+            fullName = fullName,
+            username = username,
+            phone = username,
+            assignedYardId = newYardId,
+            passwordHash = hashed?.hash ?: worker.passwordHash,
+            passwordSalt = hashed?.salt ?: worker.passwordSalt,
         )
+        userDao.updateUser(updated)
+        syncAccountToFirestore(updated, isCreate = false)
+        return RepoResult.Success(Unit)
+    }
+
+    suspend fun setWorkerActive(
+        actor: UserEntity,
+        worker: UserEntity,
+        isActive: Boolean,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
+        }
+        if (worker.isManager) {
+            return RepoResult.Error("لا يمكن إيقاف حساب المدير")
+        }
+        userDao.setUserActive(worker.id, isActive)
+        syncAccountToFirestore(worker.copy(isActive = isActive), isCreate = false)
+        return RepoResult.Success(Unit)
+    }
+
+    suspend fun updateManagerPassword(
+        actor: UserEntity,
+        targetManager: UserEntity,
+        newPasswordRaw: String,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
+        }
+        if (!targetManager.isManager) {
+            return RepoResult.Error("هذا الحساب ليس حساب مدير")
+        }
+        val password = FormatUtils.convertArabicDigitsToLatin(newPasswordRaw)
+        if (password.length < 4) {
+            return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
+        }
+        val hashed = PasswordHasher.hashPassword(password)
+        val updated = targetManager.copy(
+            passwordHash = hashed.hash,
+            passwordSalt = hashed.salt,
+        )
+        userDao.updateUser(updated)
+        syncAccountToFirestore(updated, isCreate = false)
         return RepoResult.Success(Unit)
     }
 
     suspend fun deleteWorker(actor: UserEntity, worker: UserEntity): RepoResult<Unit> {
-        if (!actor.isManager) {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
         if (worker.isManager) {
             return RepoResult.Error("لا يمكن حذف حساب المدير")
         }
         userDao.deleteUser(worker)
+        try {
+            if (FirebaseService.isBootstrappedManager(auth.currentUser)) {
+                firestore.collection("yard_accounts").document("acct_${worker.id}").delete().await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.DELETE, "yard_accounts/acct_${worker.id}")
+        }
         return RepoResult.Success(Unit)
+    }
+
+    private suspend fun syncYardToFirestore(yardId: Long, yardName: String) {
+        try {
+            val uid = auth.currentUser?.uid ?: return
+            if (!FirebaseService.isBootstrappedManager(auth.currentUser)) return
+            firestore.collection("yards").document(yardId.toString()).set(
+                mapOf(
+                    "ownerUid" to uid,
+                    "numericId" to yardId,
+                    "name" to yardName.take(100),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                ),
+            ).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(e, OperationType.CREATE, "yards/$yardId")
+        }
+    }
+
+    private suspend fun syncAccountToFirestore(account: UserEntity, isCreate: Boolean) {
+        try {
+            val uid = auth.currentUser?.uid ?: return
+            if (!FirebaseService.isBootstrappedManager(auth.currentUser)) return
+            val docRef = firestore.collection("yard_accounts").document("acct_${account.id}")
+            // Strictly hashed credentials only — plaintext password is NEVER written to Firestore
+            if (isCreate) {
+                val payload = buildMap<String, Any> {
+                    put("ownerUid", uid)
+                    put("numericId", account.id)
+                    put("username", account.username.take(100))
+                    put("displayName", account.fullName.take(100))
+                    put("role", account.role)
+                    account.assignedYardId?.let { put("assignedYardId", it) }
+                    put("phone", account.phone.take(30))
+                    put("passwordHash", account.passwordHash)
+                    put("passwordSalt", account.passwordSalt)
+                    put("isActive", account.isActive)
+                    put("createdAt", FieldValue.serverTimestamp())
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                docRef.set(payload).await()
+            } else {
+                val updates = buildMap<String, Any> {
+                    put("username", account.username.take(100))
+                    put("displayName", account.fullName.take(100))
+                    account.assignedYardId?.let { put("assignedYardId", it) }
+                    put("phone", account.phone.take(30))
+                    put("passwordHash", account.passwordHash)
+                    put("passwordSalt", account.passwordSalt)
+                    put("isActive", account.isActive)
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                docRef.update(updates).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirebaseService.handleFirestoreError(
+                e,
+                if (isCreate) OperationType.CREATE else OperationType.UPDATE,
+                "yard_accounts/acct_${account.id}",
+            )
+        }
     }
 
     companion object {
         const val DEFAULT_INITIAL_PASSWORD = "1234"
+        const val INVALID_CREDENTIALS_MESSAGE = "اسم المستخدم أو كلمة السر غير صحيحة"
+        const val ACCOUNT_DISABLED_MESSAGE = "هذا الحساب موقوف حالياً، يرجى التواصل مع المدير"
         private const val MAX_AMOUNT_IQD = 1_000_000_000_000L
     }
 }

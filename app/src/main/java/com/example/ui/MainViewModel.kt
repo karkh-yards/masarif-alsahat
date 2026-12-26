@@ -74,6 +74,7 @@ data class YardUnifiedSummary(
     val gasOilTotal: Long,
     val foodTotal: Long,
     val repairTotal: Long,
+    val receiptsTotal: Long = 0L,
     val grandTotal: Long,
     val receivedTotal: Long,
     val netBalanceIqd: Long,
@@ -87,6 +88,7 @@ data class YardExpensesUiState(
     val currentUser: UserEntity? = null,
     val currentScreen: AppScreen = AppScreen.HOME,
     val yards: List<YardEntity> = emptyList(),
+    val managers: List<UserEntity> = emptyList(),
     val workers: List<UserEntity> = emptyList(),
     val allExpenses: List<ExpenseEntity> = emptyList(),
     val allReceivedAmounts: List<ReceivedAmountEntity> = emptyList(),
@@ -131,14 +133,13 @@ data class YardExpensesUiState(
     val visibleExpensesForRole: List<ExpenseEntity>
         get() {
             val user = currentUser ?: return emptyList()
+            if (!user.isActive) return emptyList()
             return if (isManager) {
                 allExpenses
             } else {
-                // Worker strictly sees ONLY their own recorded expenses
-                allExpenses.filter {
-                    it.userId == user.id ||
-                        it.userNameSnapshot.trim().equals(user.fullName.trim(), ignoreCase = true)
-                }
+                val yardId = user.assignedYardId ?: return emptyList()
+                // Yard account strictly sees ONLY its own yard's expenses
+                allExpenses.filter { it.yardId == yardId }
             }
         }
 
@@ -154,6 +155,24 @@ data class YardExpensesUiState(
     val todayGrandTotal: Long
         get() = todayTotalsByYard.values.sum()
 
+    val totalsByCategory: Map<ExpenseCategory, Long>
+        get() = ExpenseCategory.entries.associateWith { cat ->
+            visibleExpensesForRole
+                .filter { it.category == cat.name }
+                .sumOf { it.amountIqd }
+        }
+
+    val todayTotalsByCategory: Map<ExpenseCategory, Long>
+        get() {
+            val todayStart = FormatUtils.todayStartMillis()
+            val todayExpenses = visibleExpensesForRole.filter { it.createdAt >= todayStart }
+            return ExpenseCategory.entries.associateWith { cat ->
+                todayExpenses
+                    .filter { it.category == cat.name }
+                    .sumOf { it.amountIqd }
+            }
+        }
+
     val monthlyGrandTotal: Long
         get() {
             val monthStart = FormatUtils.monthStartMillis()
@@ -165,14 +184,13 @@ data class YardExpensesUiState(
     val visibleReceivedForRole: List<ReceivedAmountEntity>
         get() {
             val user = currentUser ?: return emptyList()
+            if (!user.isActive) return emptyList()
             return if (isManager) {
                 allReceivedAmounts
             } else {
-                // Worker strictly sees ONLY their own recorded received amounts
-                allReceivedAmounts.filter {
-                    it.userId == user.id ||
-                        it.userNameSnapshot.trim().equals(user.fullName.trim(), ignoreCase = true)
-                }
+                val yardId = user.assignedYardId ?: return emptyList()
+                // Yard account strictly sees ONLY its own yard's received amounts
+                allReceivedAmounts.filter { it.yardId == yardId }
             }
         }
 
@@ -376,7 +394,9 @@ data class YardExpensesUiState(
                 val gasOil = yardExps.filter { it.category == ExpenseCategory.GAS_OIL.name }.sumOf { it.amountIqd }
                 val food = yardExps.filter { it.category == ExpenseCategory.FOOD.name }.sumOf { it.amountIqd }
                 val repair = yardExps.filter { it.category == ExpenseCategory.REPAIR.name }.sumOf { it.amountIqd }
-                val total = benzine + gasOil + food + repair
+                val receipts = yardExps.filter { it.category == ExpenseCategory.RECEIPTS.name }.sumOf { it.amountIqd }
+                // Each independent category (including RECEIPTS) is counted once only
+                val total = benzine + gasOil + food + repair + receipts
                 val received = filteredRecs.filter { it.yardId == yardId }.sumOf { it.amountIqd }
                 return YardUnifiedSummary(
                     yardId = yardId,
@@ -386,6 +406,7 @@ data class YardExpensesUiState(
                     gasOilTotal = gasOil,
                     foodTotal = food,
                     repairTotal = repair,
+                    receiptsTotal = receipts,
                     grandTotal = total,
                     receivedTotal = received,
                     netBalanceIqd = received - total,
@@ -468,7 +489,9 @@ class MainViewModel(
         },
         transientState,
     ) { (session, users, yards), dataBundle, local ->
-        val currentUser = session?.let { s -> users.firstOrNull { it.id == s.loggedInUserId } }
+        val rawUser = session?.let { s -> users.firstOrNull { it.id == s.loggedInUserId } }
+        val currentUser = rawUser?.takeIf { it.isActive }
+        val managers = users.filter { it.isManager }
         val workers = users.filter { !it.isManager }
 
         val effectiveScreen = if (currentUser == null) {
@@ -491,6 +514,7 @@ class MainViewModel(
             currentUser = currentUser,
             currentScreen = effectiveScreen,
             yards = yards,
+            managers = managers,
             workers = workers,
             allExpenses = dataBundle.expenses,
             allReceivedAmounts = dataBundle.receivedAmounts,
@@ -533,11 +557,11 @@ class MainViewModel(
 
     init {
         viewModelScope.launch {
-            when (val result = repository.syncGoogleUserSession(firebaseUser)) {
+            when (val result = repository.prepareCloudContext(firebaseUser)) {
                 is RepoResult.Success -> {
                     transientState.value = transientState.value.copy(
                         isReady = true,
-                        selectedHomeYardId = result.value.assignedYardId,
+                        selectedHomeYardId = result.value?.assignedYardId,
                     )
                 }
 
@@ -545,9 +569,7 @@ class MainViewModel(
                     repository.ensureSeeded(firebaseUser)
                     transientState.value = transientState.value.copy(
                         isReady = true,
-                        loginError = result.message,
                     )
-                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
                 }
             }
         }
@@ -619,6 +641,28 @@ class MainViewModel(
         )
     }
 
+    fun loginWithCredentials(username: String, password: String) {
+        viewModelScope.launch {
+            transientState.value = transientState.value.copy(isBusy = true, loginError = null)
+            when (val result = repository.loginWithCredentials(username, password, firebaseUser)) {
+                is RepoResult.Success -> {
+                    transientState.value = LocalTransientState(
+                        isReady = true,
+                        isBusy = false,
+                        selectedHomeYardId = result.value.assignedYardId,
+                    )
+                }
+
+                is RepoResult.Error -> {
+                    transientState.value = transientState.value.copy(
+                        isBusy = false,
+                        loginError = result.message,
+                    )
+                }
+            }
+        }
+    }
+
     fun clearLoginError() {
         if (transientState.value.loginError != null) {
             transientState.value = transientState.value.copy(loginError = null)
@@ -655,12 +699,9 @@ class MainViewModel(
         val normalized = FormatUtils.convertArabicDigitsToLatin(value)
             .filter { it in '0'..'9' }
             .take(12)
-        val current = transientState.value
-        val combined = FormatUtils.parseNonNegativeIqd(normalized) +
-            FormatUtils.parseNonNegativeIqd(current.homeScrapAmountInput)
-        transientState.value = current.copy(
+        // Keep RECEIPTS inputs strictly independent from standard category amount input
+        transientState.value = transientState.value.copy(
             homeIronAmountInput = normalized,
-            homeAmountInput = if (combined > 0L) combined.toString() else "",
         )
     }
 
@@ -668,12 +709,9 @@ class MainViewModel(
         val normalized = FormatUtils.convertArabicDigitsToLatin(value)
             .filter { it in '0'..'9' }
             .take(12)
-        val current = transientState.value
-        val combined = FormatUtils.parseNonNegativeIqd(current.homeIronAmountInput) +
-            FormatUtils.parseNonNegativeIqd(normalized)
-        transientState.value = current.copy(
+        // Keep RECEIPTS inputs strictly independent from standard category amount input
+        transientState.value = transientState.value.copy(
             homeScrapAmountInput = normalized,
-            homeAmountInput = if (combined > 0L) combined.toString() else "",
         )
     }
 
@@ -689,31 +727,37 @@ class MainViewModel(
             _events.tryEmit(UiEvent.ShowMessage("لا توجد ساحة مخصصة لتسجيل المصروف", isError = true))
             return
         }
+        val isReceiptsCategory = state.selectedHomeCategory == ExpenseCategory.RECEIPTS
         val ironTotal = state.ironTotalIqd
         val scrapTotal = state.scrapTotalIqd
         val receiptsTotal = state.receiptsGrandTotalIqd
-        val amount = if (receiptsTotal > 0L) {
-            receiptsTotal
+        val amount = if (isReceiptsCategory) {
+            if (receiptsTotal > 0L) receiptsTotal else FormatUtils.parsePositiveIqd(state.homeAmountInput)
         } else {
+            // Never mix iron/scrap receipts amounts into FOOD, REPAIR, BENZINE, or GAS_OIL
             FormatUtils.parsePositiveIqd(state.homeAmountInput)
         }
         if (amount == null || amount < 1L) {
             _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", isError = true))
             return
         }
-        val breakdownParts = buildList {
-            if (ironTotal > 0L) add("الحديد: ${FormatUtils.formatIqd(ironTotal)}")
-            if (scrapTotal > 0L) add("العتيك: ${FormatUtils.formatIqd(scrapTotal)}")
-        }
-        val combinedNote = buildString {
-            if (breakdownParts.isNotEmpty()) {
-                append(breakdownParts.joinToString(" • "))
+        val combinedNote = if (isReceiptsCategory) {
+            val breakdownParts = buildList {
+                if (ironTotal > 0L) add("الحديد: ${FormatUtils.formatIqd(ironTotal)}")
+                if (scrapTotal > 0L) add("العتيك: ${FormatUtils.formatIqd(scrapTotal)}")
             }
-            val userNote = state.homeNoteInput.trim()
-            if (userNote.isNotEmpty()) {
-                if (isNotEmpty()) append(" • ")
-                append(userNote)
+            buildString {
+                if (breakdownParts.isNotEmpty()) {
+                    append(breakdownParts.joinToString(" • "))
+                }
+                val userNote = state.homeNoteInput.trim()
+                if (userNote.isNotEmpty()) {
+                    if (isNotEmpty()) append(" • ")
+                    append(userNote)
+                }
             }
+        } else {
+            state.homeNoteInput.trim()
         }
         viewModelScope.launch {
             transientState.value = transientState.value.copy(isBusy = true)
@@ -727,16 +771,24 @@ class MainViewModel(
                 )
             ) {
                 is RepoResult.Success -> {
-                    transientState.value = transientState.value.copy(
-                        isBusy = false,
-                        homeAmountInput = "",
-                        homeIronAmountInput = "",
-                        homeScrapAmountInput = "",
-                        homeNoteInput = "",
-                    )
+                    val cur = transientState.value
+                    transientState.value = if (isReceiptsCategory) {
+                        cur.copy(
+                            isBusy = false,
+                            homeIronAmountInput = "",
+                            homeScrapAmountInput = "",
+                            homeNoteInput = "",
+                        )
+                    } else {
+                        cur.copy(
+                            isBusy = false,
+                            homeAmountInput = "",
+                            homeNoteInput = "",
+                        )
+                    }
                     _events.tryEmit(
                         UiEvent.ShowMessage(
-                            "تم حفظ مصروف ${FormatUtils.formatIqd(amount)} في ${yard.name}",
+                            "تم حفظ مصروف ${state.selectedHomeCategory.arabicLabel} (${FormatUtils.formatIqd(amount)}) في ${yard.name}",
                         ),
                     )
                 }
@@ -754,6 +806,7 @@ class MainViewModel(
         newCategory: ExpenseCategory,
         newAmountText: String,
         newNote: String,
+        newYardId: Long? = null,
     ) {
         val actor = uiState.value.currentUser ?: return
         val amount = FormatUtils.parsePositiveIqd(newAmountText)
@@ -761,10 +814,47 @@ class MainViewModel(
             _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", isError = true))
             return
         }
+        val wasAudited = uiState.value.allExpenses.firstOrNull { it.id == expenseId }?.isAudited == true
         viewModelScope.launch {
-            when (val result = repository.updateExpense(actor, expenseId, newCategory, amount, newNote)) {
+            when (
+                val result = repository.updateExpense(
+                    actor = actor,
+                    expenseId = expenseId,
+                    newCategory = newCategory,
+                    newAmountIqd = amount,
+                    newNoteRaw = newNote,
+                    newYardId = newYardId,
+                )
+            ) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم تعديل المصروف بنجاح"))
+                    _events.tryEmit(
+                        UiEvent.ShowMessage(
+                            if (wasAudited) {
+                                "تم تعديل المصروف وإلغاء علامة مدقق لإعادة التدقيق"
+                            } else {
+                                "تم تعديل المصروف بنجاح"
+                            },
+                        ),
+                    )
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun reassignExpenseYard(expenseId: Long, targetYardId: Long) {
+        val actor = uiState.value.currentUser ?: return
+        if (!actor.isManager) {
+            _events.tryEmit(UiEvent.ShowMessage("نقل المصاريف متاح للمدير فقط", isError = true))
+            return
+        }
+        viewModelScope.launch {
+            when (val result = repository.reassignExpenseYard(actor, expenseId, targetYardId)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم نقل المصروف إلى الساحة المحددة"))
                 }
 
                 is RepoResult.Error -> {
@@ -776,8 +866,8 @@ class MainViewModel(
 
     fun deleteExpense(expense: ExpenseEntity) {
         val actor = uiState.value.currentUser ?: return
-        if (!actor.isManager) {
-            _events.tryEmit(UiEvent.ShowMessage("الحذف مسموح للمدير خضير فقط", isError = true))
+        if (!actor.isManager && expense.yardId != actor.assignedYardId) {
+            _events.tryEmit(UiEvent.ShowMessage("لا يمكنك حذف مصروف يخص ساحة أخرى", isError = true))
             return
         }
         viewModelScope.launch {
@@ -874,7 +964,7 @@ class MainViewModel(
     fun deleteReceivedAmount(entity: ReceivedAmountEntity) {
         val actor = uiState.value.currentUser ?: return
         if (!actor.isManager) {
-            _events.tryEmit(UiEvent.ShowMessage("الحذف مسموح للمدير خضير فقط", isError = true))
+            _events.tryEmit(UiEvent.ShowMessage("الحذف مسموح للمدير فقط", isError = true))
             return
         }
         viewModelScope.launch {
@@ -1048,12 +1138,32 @@ class MainViewModel(
         }
     }
 
+    fun createYardAccount(
+        yardName: String,
+        username: String,
+        password: String,
+        existingYardId: Long? = null,
+    ) {
+        val actor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            when (val result = repository.createYardAccount(actor, yardName, username, password, existingYardId)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم إنشاء حساب الساحة بنجاح"))
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
     fun addWorker(fullName: String, phone: String, password: String, yardId: Long) {
         val actor = uiState.value.currentUser ?: return
         viewModelScope.launch {
             when (val result = repository.addWorker(actor, fullName, phone, password, yardId)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تمت إضافة العامل بنجاح"))
+                    _events.tryEmit(UiEvent.ShowMessage("تمت إضافة حساب الساحة بنجاح"))
                 }
 
                 is RepoResult.Error -> {
@@ -1074,7 +1184,42 @@ class MainViewModel(
         viewModelScope.launch {
             when (val result = repository.updateWorker(actor, worker, fullName, phone, newPassword, yardId)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث بيانات العامل"))
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث حساب الساحة بنجاح"))
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun toggleWorkerActive(worker: UserEntity) {
+        val actor = uiState.value.currentUser ?: return
+        val newActive = !worker.isActive
+        viewModelScope.launch {
+            when (val result = repository.setWorkerActive(actor, worker, newActive)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(
+                        UiEvent.ShowMessage(
+                            if (newActive) "تم إعادة تفعيل حساب ${worker.username}" else "تم إيقاف حساب ${worker.username}",
+                        ),
+                    )
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun updateManagerPassword(targetManager: UserEntity, newPassword: String) {
+        val actor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            when (val result = repository.updateManagerPassword(actor, targetManager, newPassword)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث كلمة سر ${targetManager.roleArabicLabel} بنجاح"))
                 }
 
                 is RepoResult.Error -> {
@@ -1089,7 +1234,7 @@ class MainViewModel(
         viewModelScope.launch {
             when (val result = repository.deleteWorker(actor, worker)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم حذف حساب ${worker.fullName}"))
+                    _events.tryEmit(UiEvent.ShowMessage("تم حذف حساب ${worker.username}"))
                 }
 
                 is RepoResult.Error -> {

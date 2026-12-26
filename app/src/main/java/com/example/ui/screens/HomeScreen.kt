@@ -74,12 +74,14 @@ import com.example.ui.components.PillBadge
 import com.example.ui.components.ReceiptsTotalsSection
 import com.example.ui.components.SoftCircleIconButton
 import com.example.ui.components.tableTitle
+import com.example.ui.components.icon
 import com.example.ui.theme.UnreadBadgeRed
 import com.example.util.FormatUtils
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Assessment
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.foundation.horizontalScroll
 import com.example.ui.theme.DeletePillBackground
 import com.example.ui.theme.DeletePillText
 
@@ -174,17 +176,24 @@ fun HomeScreen(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
+                    val headerIdentity = if (uiState.isManager) {
+                        user.fullName
+                    } else {
+                        uiState.assignedYard?.name ?: user.fullName
+                    }
                     Text(
-                        text = user.fullName,
-                        style = MaterialTheme.typography.titleMedium,
+                        text = headerIdentity,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     val roleBadgeText = if (uiState.isManager) {
-                        stringResource(R.string.role_manager)
+                        user.roleArabicLabel
                     } else {
-                        val yardName = uiState.assignedYard?.name ?: "غير مخصص"
-                        stringResource(R.string.role_worker_prefix, yardName)
+                        user.username
                     }
                     PillBadge(text = roleBadgeText)
                 }
@@ -344,8 +353,16 @@ fun HomeScreen(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
             }
+
+            // Independent 5-Category Summary Strip (طعام، تصليح، بانزين، كاز، وصولات)
+            CategorySummaryStrip(
+                totalsByCategory = uiState.totalsByCategory,
+                onOpenCategoryTable = onOpenCategoryTable,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Received Funds & Live Balance Card (accessible for Manager & Workers)
             val isNegativeBalance = uiState.netBalanceIqd < 0L
@@ -502,9 +519,9 @@ fun HomeScreen(
                             )
                             Text(
                                 text = if (uiState.isManager) {
-                                    "كل الساحات • بانزين + كاز + أكل وشرب + تصليح"
+                                    "كل الساحات • بانزين + كاز + طعام + تصليح + وصولات"
                                 } else {
-                                    "مصاريفك فقط بالتفاصيل (بانزين + كاز + أكل + تصليح)"
+                                    "مصاريفك فقط (بانزين + كاز + طعام + تصليح + وصولات)"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -631,17 +648,61 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            // Section: مجموع وصولات (مبالغ الحديد + مبالغ العتيك + مجموع وصولات الكلي)
-            ReceiptsTotalsSection(
-                ironAmountInput = uiState.homeIronAmountInput,
-                scrapAmountInput = uiState.homeScrapAmountInput,
-                ironTotalIqd = uiState.ironTotalIqd,
-                scrapTotalIqd = uiState.scrapTotalIqd,
-                grandTotalIqd = uiState.receiptsGrandTotalIqd,
-                onIronAmountChange = onIronAmountChange,
-                onScrapAmountChange = onScrapAmountChange,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
+            // Section: Independent amount input for standard categories vs Iron/Scrap for RECEIPTS ("مجموع وصولات")
+            if (uiState.selectedHomeCategory == ExpenseCategory.RECEIPTS) {
+                ReceiptsTotalsSection(
+                    ironAmountInput = uiState.homeIronAmountInput,
+                    scrapAmountInput = uiState.homeScrapAmountInput,
+                    ironTotalIqd = uiState.ironTotalIqd,
+                    scrapTotalIqd = uiState.scrapTotalIqd,
+                    grandTotalIqd = uiState.receiptsGrandTotalIqd,
+                    onIronAmountChange = onIronAmountChange,
+                    onScrapAmountChange = onScrapAmountChange,
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            } else {
+                Text(
+                    text = "${stringResource(R.string.amount_label)} (${uiState.selectedHomeCategory.arabicLabel})",
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = uiState.homeAmountInput,
+                    onValueChange = onAmountChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .testTag("amount_input"),
+                    placeholder = {
+                        Text(
+                            text = stringResource(R.string.amount_hint),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        )
+                    },
+                    trailingIcon = {
+                        Text(
+                            text = stringResource(R.string.currency_iqd),
+                            modifier = Modifier.padding(end = 12.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    ),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Next,
+                    ),
+                )
+            }
 
             Spacer(modifier = Modifier.height(18.dp))
 
@@ -722,7 +783,10 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { showLogoutDialog = false },
             title = { Text("تسجيل الخروج") },
-            text = { Text("هل تريد تسجيل الخروج من حساب ${user.fullName}؟ جميع البيانات والمصاريف محفوظة بأمان.") },
+            text = {
+                val accountLabel = if (uiState.isManager) user.fullName else (uiState.assignedYard?.name ?: user.username)
+                Text("هل تريد تسجيل الخروج من حساب $accountLabel؟ جميع البيانات والمصاريف محفوظة بأمان.")
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1018,3 +1082,79 @@ private fun BalanceMiniCell(
         }
     }
 }
+
+@Composable
+private fun CategorySummaryStrip(
+    totalsByCategory: Map<ExpenseCategory, Long>,
+    onOpenCategoryTable: (ExpenseCategory) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .testTag("home_category_summary_strip"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ExpenseCategory.entries.forEach { category ->
+            val total = totalsByCategory[category] ?: 0L
+            val isReceipts = category == ExpenseCategory.RECEIPTS
+            Surface(
+                modifier = Modifier
+                    .widthIn(min = 104.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onOpenCategoryTable(category) }
+                    .testTag("summary_chip_${category.name.lowercase()}"),
+                shape = RoundedCornerShape(14.dp),
+                color = if (isReceipts) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                border = BorderStroke(
+                    width = if (isReceipts) 1.2.dp else 1.dp,
+                    color = if (isReceipts) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = category.icon(),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = if (isReceipts) "مجموع الوصولات" else category.arabicLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isReceipts) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = FormatUtils.formatIqd(total),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+

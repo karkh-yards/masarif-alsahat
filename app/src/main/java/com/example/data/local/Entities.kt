@@ -6,6 +6,7 @@ import androidx.room.PrimaryKey
 
 enum class UserRole {
     MANAGER,
+    EXECUTIVE_MANAGER,
     WORKER,
 }
 
@@ -13,7 +14,8 @@ enum class ExpenseCategory(val arabicLabel: String) {
     FOOD("طعام وشراب"),
     REPAIR("تصليح"),
     BENZINE("بانزين"),
-    GAS_OIL("كاز");
+    GAS_OIL("كاز"),
+    RECEIPTS("وصولات");
 
     companion object {
         fun fromKey(key: String): ExpenseCategory {
@@ -41,8 +43,8 @@ enum class ReceivedSource(val arabicLabel: String) {
 
 enum class AuditFilter(val arabicLabel: String) {
     ALL("الكل"),
-    AUDITED("مدقق"),
-    PENDING("غير مدقق"),
+    AUDITED("المدقق فقط"),
+    PENDING("غير المدقق فقط"),
 }
 
 @Entity(
@@ -71,9 +73,24 @@ data class UserEntity(
     val passwordSalt: String,
     val role: String,
     val assignedYardId: Long?,
+    val isActive: Boolean = true,
     val createdAt: Long = System.currentTimeMillis(),
 ) {
-    val isManager: Boolean get() = role == UserRole.MANAGER.name || fullName.trim().contains("خضير")
+    val isGeneralManager: Boolean
+        get() = role == UserRole.MANAGER.name || fullName.trim().contains("خضير")
+
+    val isExecutiveManager: Boolean
+        get() = role == UserRole.EXECUTIVE_MANAGER.name
+
+    val isManager: Boolean
+        get() = isGeneralManager || isExecutiveManager
+
+    val roleArabicLabel: String
+        get() = when {
+            isGeneralManager -> "مدير عام"
+            isExecutiveManager -> "مدير تنفيذي"
+            else -> "حساب ساحة"
+        }
 }
 
 @Entity(

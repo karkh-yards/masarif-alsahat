@@ -55,6 +55,7 @@ import com.example.ui.screens.ManageScreen
 import com.example.ui.screens.NotificationsScreen
 import com.example.ui.screens.ReceivedAmountsScreen
 import com.example.ui.screens.UnifiedYardExpensesScreen
+import com.example.ui.screens.YardLoginScreen
 import com.example.ui.theme.YardExpensesTheme
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -234,6 +235,10 @@ private fun AuthenticatedYardExpensesApp(
     }
 
     val handleLogout: () -> Unit = {
+        viewModel.logout()
+    }
+
+    val handleSwitchGoogleAccount: () -> Unit = {
         scope.launch {
             viewModel.prepareLogout()
             signOutGoogle(credentialManager, scope, firebaseAuth = firebaseAuth)
@@ -245,13 +250,21 @@ private fun AuthenticatedYardExpensesApp(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        if (!uiState.isReady || uiState.currentUser == null) {
+        if (!uiState.isReady) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
             }
+        } else if (uiState.currentUser == null) {
+            YardLoginScreen(
+                isBusy = uiState.isBusy,
+                errorMessage = uiState.loginError,
+                onLogin = viewModel::loginWithCredentials,
+                onClearError = viewModel::clearLoginError,
+                onSwitchGoogleAccount = handleSwitchGoogleAccount,
+            )
         } else {
             AnimatedContent(
                 targetState = uiState.currentScreen.name,
@@ -287,7 +300,12 @@ private fun AuthenticatedYardExpensesApp(
                         onExactDateChange = viewModel::updateCategoryTableExactDate,
                         onAuditFilterChange = viewModel::updateCategoryTableAuditFilter,
                         onToggleAudit = viewModel::toggleExpenseAudit,
-                        onEditExpense = viewModel::updateExpense,
+                        onEditExpense = { id, cat, amount, note ->
+                            viewModel.updateExpense(id, cat, amount, note)
+                        },
+                        onEditExpenseWithYard = { id, cat, amount, note, yardId ->
+                            viewModel.updateExpense(id, cat, amount, note, yardId)
+                        },
                         onDeleteExpense = viewModel::deleteExpense,
                     )
 
@@ -303,7 +321,12 @@ private fun AuthenticatedYardExpensesApp(
                         onToggleAudit = viewModel::toggleExpenseAudit,
                         onOpenReceived = { viewModel.navigateTo(AppScreen.RECEIVED) },
                         onOpenUnifiedYards = { viewModel.navigateTo(AppScreen.UNIFIED_YARDS) },
-                        onEditExpense = viewModel::updateExpense,
+                        onEditExpense = { id, cat, amount, note ->
+                            viewModel.updateExpense(id, cat, amount, note)
+                        },
+                        onEditExpenseWithYard = { id, cat, amount, note, yardId ->
+                            viewModel.updateExpense(id, cat, amount, note, yardId)
+                        },
                         onDeleteExpense = viewModel::deleteExpense,
                     )
 
@@ -342,9 +365,12 @@ private fun AuthenticatedYardExpensesApp(
                         onBack = viewModel::navigateBack,
                         onAddYard = viewModel::addYard,
                         onDeleteYard = viewModel::deleteYard,
+                        onCreateYardAccount = viewModel::createYardAccount,
                         onAddWorker = viewModel::addWorker,
                         onUpdateWorker = viewModel::updateWorker,
+                        onToggleWorkerActive = viewModel::toggleWorkerActive,
                         onDeleteWorker = viewModel::deleteWorker,
+                        onUpdateManagerPassword = viewModel::updateManagerPassword,
                     )
                 }
             }

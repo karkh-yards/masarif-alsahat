@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LocalGasStation
 import androidx.compose.material.icons.rounded.OilBarrel
 import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Warehouse
@@ -109,12 +110,13 @@ fun UnifiedYardExpensesScreen(
     val grandGasOil = summaries.sumOf { it.gasOilTotal }
     val grandFood = summaries.sumOf { it.foodTotal }
     val grandRepair = summaries.sumOf { it.repairTotal }
+    val grandReceipts = summaries.sumOf { it.receiptsTotal }
 
     var showDatePicker by remember { mutableStateOf(false) }
     val expandedYardIds = remember { mutableStateMapOf<Long, Boolean>() }
 
     val subtitle = if (uiState.isManager) {
-        "${user.fullName} • كل الساحات والموظفين (${summaries.size} ساحة)"
+        "${user.roleArabicLabel} • ${user.fullName} • كل الساحات (${summaries.size} ساحة)"
     } else {
         val yardName = uiState.assignedYard?.name ?: "غير مخصصة"
         "${user.fullName} • مصاريفك فقط ($yardName)"
@@ -152,6 +154,7 @@ fun UnifiedYardExpensesScreen(
                     gasOilTotal = s.gasOilTotal,
                     foodTotal = s.foodTotal,
                     repairTotal = s.repairTotal,
+                    receiptsTotal = s.receiptsTotal,
                     grandTotal = s.grandTotal,
                     auditedCount = s.auditedCount,
                     pendingCount = s.pendingCount,
@@ -240,7 +243,7 @@ fun UnifiedYardExpensesScreen(
                                     color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.16f),
                                 ) {
                                     Text(
-                                        text = "بانزين+كاز+طعام+تصليح",
+                                        text = "بانزين+كاز+طعام+تصليح+وصولات",
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.onPrimary,
@@ -273,6 +276,14 @@ fun UnifiedYardExpensesScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
+
+                            HeroCategoryMini(
+                                label = "مجموع الوصولات",
+                                amountIqd = grandReceipts,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("unified_hero_receipts_total"),
+                            )
                         }
                     }
                 }
@@ -359,11 +370,7 @@ fun UnifiedYardExpensesScreen(
                             }
                         }
 
-                        val auditLabel = when (filters.auditFilter) {
-                            AuditFilter.ALL -> "كل حالات التدقيق"
-                            AuditFilter.AUDITED -> "مدقق"
-                            AuditFilter.PENDING -> "غير مدقق"
-                        }
+                        val auditLabel = "التدقيق: ${filters.auditFilter.arabicLabel}"
                         UnifiedFilterDropdown(
                             label = auditLabel,
                             options = AuditFilter.entries.map { it.arabicLabel to it },
@@ -688,6 +695,14 @@ private fun YardUnifiedCard(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                CategoryBreakdownTile(
+                    title = "مجموع الوصولات",
+                    amountIqd = summary.receiptsTotal,
+                    icon = Icons.Rounded.ReceiptLong,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("unified_yard_receipts_tile_${summary.yardId}"),
+                )
             }
 
             // Compact Received vs Net Balance Strip for this yard
@@ -894,9 +909,12 @@ private fun UnifiedExpenseDetailRow(
             AuditStatusChip(
                 isAudited = expense.isAudited,
                 auditedByName = expense.auditedByName,
+                auditedAt = expense.auditedAt,
                 canToggle = isManager,
                 onToggle = onToggleAudit,
-                modifier = Modifier.testTag("unified_audit_toggle_${expense.id}"),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .testTag("unified_audit_toggle_${expense.id}"),
             )
         }
     }

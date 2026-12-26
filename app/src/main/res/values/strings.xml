@@ -19,7 +19,7 @@
     <string name="note_label">ملاحظة (اختياري)</string>
     <string name="note_hint">مثال: غداء للعمال أو صيانة مولدة...</string>
     <string name="save_expense">حفظ المصروف</string>
-    <string name="manage_yards_workers">إدارة الساحات والعمال</string>
+    <string name="manage_yards_workers">إدارة الحسابات والساحات</string>
     <string name="other_yards_locked">الساحات الأخرى</string>
     <string name="assigned_yard_hint">ساحتك المخصصة (مختارة تلقائياً)</string>
     <string name="yard_fixed_label">ثابتة</string>
@@ -51,6 +51,7 @@
     <string name="category_repair">تصليح</string>
     <string name="category_benzine">بانزين</string>
     <string name="category_gas_oil">كاز</string>
+    <string name="category_receipts">وصولات</string>
     <string name="cd_app_logo">شعار تطبيق مصاريف الساحات</string>
     <string name="cd_open_log">فتح سجل المصاريف</string>
     <string name="cd_open_notifications">فتح إشعارات المدير</string>

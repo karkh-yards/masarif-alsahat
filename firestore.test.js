@@ -135,8 +135,20 @@ test("Worker can create and edit own expense, cannot tamper with audit or read o
     })
   );
 
-  // Worker cannot delete
-  await assertFails(workerADb.collection("expenses").doc("exp_a1").delete());
+  // Worker cannot delete another user's expense
+  await assertFails(workerBDb.collection("expenses").doc("exp_a1").delete());
+
+  // Worker cannot change yardId of own expense
+  await assertFails(
+    workerADb.collection("expenses").doc("exp_a1").update({
+      yardId: 2,
+      yardNameSnapshot: "ساحة الداخلي",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Worker can delete own expense
+  await assertSucceeds(workerADb.collection("expenses").doc("exp_a1").delete());
 });
 
 test("Verified manager can list, audit, and delete all expenses; unverified email spoof denied", async () => {
@@ -171,10 +183,12 @@ test("Verified manager can list, audit, and delete all expenses; unverified emai
     })
   );
 
-  // Verified manager can list, audit, and delete
+  // Verified manager can list, reassign yard, audit, and delete
   await assertSucceeds(managerDb.collection("expenses").get());
   await assertSucceeds(
     managerDb.collection("expenses").doc("exp_a2").update({
+      yardId: 1,
+      yardNameSnapshot: "ساحة الدولي",
       audited: true,
       auditedByName: "خضير",
       auditedAt: new Date(Date.now() - 400),
@@ -236,3 +250,115 @@ test("Rejects shadow fields, future timestamps, and role escalation", async () =
     })
   );
 });
+
+test("Only verified manager can manage hashed-only yard_accounts; plaintext password forbidden", async () => {
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+
+  await assertSucceeds(
+    managerDb.collection("yard_accounts").doc("acct_2").set({
+      ownerUid: MANAGER_UID,
+      numericId: 2,
+      username: "yard_intl",
+      displayName: "ساحة الدولي",
+      role: "WORKER",
+      assignedYardId: 1,
+      phone: "07701111111",
+      passwordHash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      passwordSalt: "BBBBBBBBBBBBBBBBBBBBBB==",
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    managerDb.collection("yard_accounts").doc("acct_plain").set({
+      ownerUid: MANAGER_UID,
+      numericId: 3,
+      username: "bad_acct",
+      displayName: "ساحة",
+      role: "WORKER",
+      assignedYardId: 1,
+      passwordHash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      passwordSalt: "BBBBBBBBBBBBBBBBBBBBBB==",
+      password: "plaintext-should-fail",
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(workerADb.collection("yard_accounts").get());
+  await assertFails(workerADb.collection("yard_accounts").doc("acct_2").get());
+});
+
+test("Supports RECEIPTS category, EXECUTIVE_MANAGER role, and forces audit clear on owner edit", async () => {
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    managerDb.collection("yard_accounts").doc("acct_exec").set({
+      ownerUid: MANAGER_UID,
+      numericId: 10,
+      username: "executive",
+      displayName: "المدير التنفيذي",
+      role: "EXECUTIVE_MANAGER",
+      passwordHash: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      passwordSalt: "BBBBBBBBBBBBBBBBBBBBBB==",
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    workerADb.collection("expenses").doc("exp_rcpt").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 201,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "أبو حيدر",
+      category: "RECEIPTS",
+      amountIqd: 2000000,
+      note: "الحديد: 1,250,000 د.ع • العتيك: 750,000 د.ع",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Manager audits the receipt expense
+  await assertSucceeds(
+    managerDb.collection("expenses").doc("exp_rcpt").update({
+      audited: true,
+      auditedByName: "المدير التنفيذي",
+      auditedAt: new Date(Date.now() - 1000),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Owner cannot edit while keeping audited=true
+  await assertFails(
+    workerADb.collection("expenses").doc("exp_rcpt").update({
+      amountIqd: 2100000,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Owner CAN edit if audit fields are cleared
+  const { FieldValue } = require("firebase/firestore");
+  await assertSucceeds(
+    workerADb.collection("expenses").doc("exp_rcpt").update({
+      amountIqd: 2100000,
+      audited: false,
+      auditedByName: FieldValue.delete(),
+      auditedAt: FieldValue.delete(),
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+});
+

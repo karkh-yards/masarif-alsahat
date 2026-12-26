@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -98,6 +100,7 @@ fun ExpenseLogScreen(
     onOpenUnifiedYards: () -> Unit,
     onEditExpense: (expenseId: Long, category: ExpenseCategory, amountText: String, note: String) -> Unit,
     onDeleteExpense: (ExpenseEntity) -> Unit,
+    onEditExpenseWithYard: ((expenseId: Long, category: ExpenseCategory, amountText: String, note: String, yardId: Long?) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -108,10 +111,10 @@ fun ExpenseLogScreen(
     var deletingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
 
     val subtitle = if (uiState.isManager) {
-        "${user.fullName} • مدير (كل الساحات والموظفين)"
+        "${user.fullName} • ${user.roleArabicLabel} (كل الساحات والمصاريف)"
     } else {
         val yardName = uiState.assignedYard?.name ?: "غير مخصصة"
-        "${user.fullName} • مصاريفك فقط ($yardName)"
+        "$yardName • مصاريف الساحة فقط"
     }
 
     val filteredExpenses = uiState.filteredExpenses
@@ -239,6 +242,74 @@ fun ExpenseLogScreen(
                     }
                 }
 
+                // Independent 5-Category Totals Strip (includes مجموع الوصولات separately)
+                item {
+                    val categoryTotals = uiState.totalsByCategory
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("log_category_totals_strip"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ExpenseCategory.entries.forEach { cat ->
+                            val isSelected = filters.selectedCategory == cat
+                            val isReceipts = cat == ExpenseCategory.RECEIPTS
+                            Surface(
+                                modifier = Modifier
+                                    .widthIn(min = 104.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        onCategoryFilterChange(if (isSelected) null else cat)
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else if (isReceipts) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected || isReceipts) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    },
+                                ),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = if (isReceipts) "مجموع الوصولات" else cat.arabicLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = FormatUtils.formatIqd(categoryTotals[cat] ?: 0L),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Received Amounts & Balance quick bar
                 item {
                     val isNegative = uiState.netBalanceIqd < 0L
@@ -324,9 +395,9 @@ fun ExpenseLogScreen(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (uiState.isManager) {
-                                    "مصاريف موحدة لكل ساحة (بانزين+كاز+طعام+تصليح)"
+                                    "مصاريف موحدة لكل ساحة (بانزين+كاز+طعام+تصليح+وصولات)"
                                 } else {
-                                    "مجموع مصاريفك بالتفاصيل (بانزين+كاز+طعام+تصليح)"
+                                    "مجموع مصاريفك (بانزين+كاز+طعام+تصليح+وصولات)"
                                 },
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.primary,
@@ -530,11 +601,7 @@ fun ExpenseLogScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            val auditLabel = when (filters.auditFilter) {
-                                AuditFilter.ALL -> "كل حالات التدقيق"
-                                AuditFilter.AUDITED -> "مدقق"
-                                AuditFilter.PENDING -> "غير مدقق"
-                            }
+                            val auditLabel = "التدقيق: ${filters.auditFilter.arabicLabel}"
                             FilterDropdownPill(
                                 label = auditLabel,
                                 modifier = Modifier
@@ -668,13 +735,12 @@ fun ExpenseLogScreen(
                     }
                 } else {
                     items(filteredExpenses, key = { it.id }) { expense ->
-                        val canEdit = uiState.isManager ||
-                            (expense.userId == user.id && expense.yardId == user.assignedYardId)
+                        val canEdit = uiState.isManager || expense.yardId == user.assignedYardId
                         ExpenseLogCard(
                             expense = expense,
                             isManager = uiState.isManager,
                             canEditExpense = canEdit,
-                            canDeleteExpense = uiState.isManager,
+                            canDeleteExpense = canEdit,
                             onToggleAudit = { onToggleAudit(expense) },
                             onEdit = { editingExpense = expense },
                             onDelete = { deletingExpense = expense },
@@ -695,39 +761,46 @@ fun ExpenseLogScreen(
                 onEditExpense(expense.id, category, amountText, note)
                 editingExpense = null
             },
+            availableYardsForManager = if (uiState.isManager) uiState.yards else emptyList(),
+            onSaveWithYard = if (uiState.isManager && onEditExpenseWithYard != null) {
+                { category, amountText, note, yardId ->
+                    onEditExpenseWithYard(expense.id, category, amountText, note, yardId)
+                    editingExpense = null
+                }
+            } else {
+                null
+            },
         )
     }
 
-    if (uiState.isManager) {
-        deletingExpense?.let { expense ->
-            AlertDialog(
-                onDismissRequest = { deletingExpense = null },
-                title = { Text("تأكيد الحذف") },
-                text = {
-                    Text("هل انت متأكد من حذف هذا المصروف؟")
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onDeleteExpense(expense)
-                            deletingExpense = null
-                        },
-                        modifier = Modifier.testTag("confirm_delete_expense"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.delete_action),
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { deletingExpense = null }) {
-                        Text(stringResource(R.string.cancel_action))
-                    }
-                },
-            )
-        }
+    deletingExpense?.let { expense ->
+        AlertDialog(
+            onDismissRequest = { deletingExpense = null },
+            title = { Text("تأكيد الحذف") },
+            text = {
+                Text("هل انت متأكد من حذف هذا المصروف؟")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteExpense(expense)
+                        deletingExpense = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_expense"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.delete_action),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingExpense = null }) {
+                    Text(stringResource(R.string.cancel_action))
+                }
+            },
+        )
     }
 }
 
@@ -893,9 +966,12 @@ private fun ExpenseLogCard(
                 AuditStatusChip(
                     isAudited = expense.isAudited,
                     auditedByName = expense.auditedByName,
+                    auditedAt = expense.auditedAt,
                     canToggle = isManager,
                     onToggle = onToggleAudit,
-                    modifier = Modifier.testTag("audit_toggle_expense_${expense.id}"),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("audit_toggle_expense_${expense.id}"),
                 )
 
                 if (canEditExpense || canDeleteExpense) {

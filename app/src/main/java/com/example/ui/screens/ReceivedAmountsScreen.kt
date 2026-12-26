@@ -104,7 +104,7 @@ fun ReceivedAmountsScreen(
     var deletingItem by remember { mutableStateOf<ReceivedAmountEntity?>(null) }
 
     val subtitle = if (uiState.isManager) {
-        "${user.fullName} • كل الساحات والموظفين (البورصة / المدير)"
+        "${user.roleArabicLabel} • ${user.fullName} • كل الساحات (البورصة / المدير)"
     } else {
         val yardName = uiState.assignedYard?.name ?: "غير مخصصة"
         "${user.fullName} • وارداتك فقط ($yardName)"
@@ -353,11 +353,7 @@ fun ReceivedAmountsScreen(
                                     .testTag("received_date_filter"),
                             )
 
-                            val auditLabel = when (filters.auditFilter) {
-                                AuditFilter.ALL -> "كل حالات التدقيق"
-                                AuditFilter.AUDITED -> "مدقق"
-                                AuditFilter.PENDING -> "غير مدقق"
-                            }
+                            val auditLabel = "التدقيق: ${filters.auditFilter.arabicLabel}"
                             ReceivedFilterDropdown(
                                 label = auditLabel,
                                 options = AuditFilter.entries.map { it.arabicLabel to it },
@@ -699,9 +695,12 @@ private fun ReceivedAmountCard(
                 AuditStatusChip(
                     isAudited = item.isAudited,
                     auditedByName = item.auditedByName,
+                    auditedAt = item.auditedAt,
                     canToggle = isManager,
                     onToggle = onToggleAudit,
-                    modifier = Modifier.testTag("received_audit_toggle_${item.id}"),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("received_audit_toggle_${item.id}"),
                 )
 
                 if (isManager) {

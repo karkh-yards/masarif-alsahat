@@ -20,13 +20,17 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.HourglassEmpty
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LocalGasStation
 import androidx.compose.material.icons.rounded.OilBarrel
+import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.Warehouse
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,16 +59,19 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
+import com.example.data.local.YardEntity
 import com.example.ui.theme.EditChipBg
 import com.example.ui.theme.EditChipText
 import com.example.ui.theme.PendingAuditBg
 import com.example.ui.theme.PendingAuditText
+import com.example.util.FormatUtils
 
 fun ExpenseCategory.icon(): ImageVector = when (this) {
     ExpenseCategory.FOOD -> Icons.Rounded.Restaurant
     ExpenseCategory.REPAIR -> Icons.Rounded.Build
     ExpenseCategory.BENZINE -> Icons.Rounded.LocalGasStation
     ExpenseCategory.GAS_OIL -> Icons.Rounded.OilBarrel
+    ExpenseCategory.RECEIPTS -> Icons.Rounded.ReceiptLong
 }
 
 fun ExpenseCategory.tableTitle(): String = when (this) {
@@ -72,9 +79,13 @@ fun ExpenseCategory.tableTitle(): String = when (this) {
     ExpenseCategory.REPAIR -> "مصاريف التصليح"
     ExpenseCategory.BENZINE -> "مصاريف البانزين"
     ExpenseCategory.GAS_OIL -> "مصاريف الكاز"
+    ExpenseCategory.RECEIPTS -> "مجموع الوصولات"
 }
 
-fun ExpenseCategory.tableTotalPrefix(): String = "مجموع ${tableTitle()}"
+fun ExpenseCategory.tableTotalPrefix(): String = when (this) {
+    ExpenseCategory.RECEIPTS -> "مجموع الوصولات"
+    else -> "مجموع ${tableTitle()}"
+}
 
 @Composable
 fun AppLogoBadge(
@@ -418,6 +429,113 @@ fun CategorySelectorGrid(
                 }
             }
         }
+        // 5th independent category button: مجموع وصولات (aligned with user mockup)
+        CategorySelectorItem(
+            category = ExpenseCategory.RECEIPTS,
+            label = if (onCategoryIconClick != null) "مجموع وصولات" else ExpenseCategory.RECEIPTS.arabicLabel,
+            isSelected = selectedCategory == ExpenseCategory.RECEIPTS,
+            onClick = { onCategorySelected(ExpenseCategory.RECEIPTS) },
+            onCategoryIconClick = onCategoryIconClick,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun CategorySelectorItem(
+    category: ExpenseCategory,
+    label: String,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onCategoryIconClick: ((ExpenseCategory) -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .height(54.dp)
+            .testTag("category_${category.name.lowercase()}")
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        border = if (isSelected) {
+            null
+        } else {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        },
+        shadowElevation = if (isSelected) 2.dp else 0.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = if (onCategoryIconClick != null) 4.dp else 12.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = if (onCategoryIconClick != null) {
+                Arrangement.Start
+            } else {
+                Arrangement.Center
+            },
+        ) {
+            if (onCategoryIconClick != null) {
+                IconButton(
+                    onClick = { onCategoryIconClick(category) },
+                    modifier = Modifier.testTag("open_table_${category.name.lowercase()}"),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.2f)
+                                } else {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = category.icon(),
+                            contentDescription = "عرض جدول ${category.tableTitle()}",
+                            tint = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(2.dp))
+            } else {
+                Icon(
+                    imageVector = category.icon(),
+                    contentDescription = null,
+                    tint = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -426,16 +544,25 @@ fun EditExpenseDialog(
     expense: ExpenseEntity,
     onDismiss: () -> Unit,
     onSave: (ExpenseCategory, String, String) -> Unit,
+    availableYardsForManager: List<YardEntity> = emptyList(),
+    onSaveWithYard: ((ExpenseCategory, String, String, Long?) -> Unit)? = null,
 ) {
     var category by remember(expense) { mutableStateOf(ExpenseCategory.fromKey(expense.category)) }
     var amountText by remember(expense) { mutableStateOf(expense.amountIqd.toString()) }
     var note by remember(expense) { mutableStateOf(expense.note) }
+    var selectedYardId by remember(expense) { mutableStateOf(expense.yardId) }
+    var yardDropdownExpanded by remember { mutableStateOf(false) }
+
+    val canReassignYard = availableYardsForManager.isNotEmpty() && onSaveWithYard != null
+    val selectedYardName = availableYardsForManager
+        .firstOrNull { it.id == selectedYardId }?.name
+        ?: expense.yardNameSnapshot
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "تعديل مصروف ${expense.yardNameSnapshot}",
+                text = "تعديل مصروف $selectedYardName",
                 style = MaterialTheme.typography.titleLarge,
             )
         },
@@ -444,6 +571,61 @@ fun EditExpenseDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                if (canReassignYard) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "الساحة المخصصة",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { yardDropdownExpanded = true }
+                                    .testTag("edit_expense_yard_selector"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = selectedYardName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "تغيير الساحة",
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = yardDropdownExpanded,
+                                onDismissRequest = { yardDropdownExpanded = false },
+                            ) {
+                                availableYardsForManager.forEach { yard ->
+                                    DropdownMenuItem(
+                                        text = { Text(yard.name) },
+                                        onClick = {
+                                            selectedYardId = yard.id
+                                            yardDropdownExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 CategorySelectorGrid(
                     selectedCategory = category,
                     onCategorySelected = { category = it },
@@ -484,7 +666,13 @@ fun EditExpenseDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(category, amountText, note) },
+                onClick = {
+                    if (canReassignYard) {
+                        onSaveWithYard?.invoke(category, amountText, note, selectedYardId)
+                    } else {
+                        onSave(category, amountText, note)
+                    }
+                },
                 modifier = Modifier.testTag("save_edit_expense_button"),
             ) {
                 Text(stringResource(R.string.save_action))
@@ -505,44 +693,87 @@ fun AuditStatusChip(
     canToggle: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
+    auditedAt: Long? = null,
 ) {
     val bgColor = if (isAudited) EditChipBg else PendingAuditBg
     val fgColor = if (isAudited) EditChipText else PendingAuditText
-    val label = when {
-        isAudited && !auditedByName.isNullOrBlank() -> "مدقق ✓ ($auditedByName)"
-        isAudited -> "مدقق ✓"
-        canToggle -> "تدقيق"
+    val badgeText = when {
+        isAudited -> "مدقق"
+        canToggle -> "مدقق"
         else -> "بانتظار التدقيق"
     }
     val icon = if (isAudited) Icons.Rounded.CheckCircle else Icons.Rounded.HourglassEmpty
+    val auditMetaText = remember(isAudited, auditedByName, auditedAt) {
+        if (!isAudited) {
+            null
+        } else {
+            val parts = buildList {
+                if (!auditedByName.isNullOrBlank()) add(auditedByName)
+                if (auditedAt != null && auditedAt > 0L) {
+                    add(FormatUtils.formatTableDateTime(auditedAt).replace("\n", " "))
+                }
+            }
+            if (parts.isEmpty()) null else parts.joinToString(" • ")
+        }
+    }
 
-    if (canToggle) {
-        Surface(
-            modifier = modifier
-                .height(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(onClick = onToggle),
-            color = Color.Transparent,
-            shape = RoundedCornerShape(12.dp),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        if (canToggle) {
+            Surface(
+                modifier = Modifier
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onToggle),
+                color = Color.Transparent,
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Box(contentAlignment = Alignment.CenterStart) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (isAudited) bgColor else MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = if (isAudited) "مدقق - اضغط لإلغاء التدقيق" else "اضغط لوضع علامة مدقق",
+                            tint = if (isAudited) fgColor else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = if (isAudited) "مدقق ✓" else "تأكيد مدقق",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (isAudited) fgColor else MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        } else {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = bgColor,
+            ) {
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(bgColor)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
                         imageVector = icon,
-                        contentDescription = if (isAudited) "مدقق - اضغط لإلغاء التدقيق" else "اضغط لتدقيق السجل",
+                        contentDescription = if (isAudited) "مدقق" else "بانتظار تدقيق المدير",
                         tint = fgColor,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(14.dp),
                     )
                     Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = fgColor,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -550,31 +781,16 @@ fun AuditStatusChip(
                 }
             }
         }
-    } else {
-        Surface(
-            modifier = modifier,
-            shape = RoundedCornerShape(50),
-            color = bgColor,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = if (isAudited) "تم التدقيق" else "بانتظار تدقيق المدير",
-                    tint = fgColor,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = if (isAudited) "مدقق ✓" else "بانتظار التدقيق",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = fgColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+
+        if (auditMetaText != null) {
+            Text(
+                text = auditMetaText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }

@@ -96,7 +96,7 @@ private val ColTypeWidth = 104.dp
 private val ColAmountWidth = 116.dp
 private val ColNoteWidth = 158.dp
 private val ColWorkerWidth = 106.dp
-private val ColAuditWidth = 108.dp
+private val ColAuditWidth = 154.dp
 private val ColActionWidth = 76.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -111,6 +111,7 @@ fun CategoryTableScreen(
     onToggleAudit: (ExpenseEntity) -> Unit,
     onEditExpense: (expenseId: Long, category: ExpenseCategory, amountText: String, note: String) -> Unit,
     onDeleteExpense: (ExpenseEntity) -> Unit,
+    onEditExpenseWithYard: ((expenseId: Long, category: ExpenseCategory, amountText: String, note: String, yardId: Long?) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -153,7 +154,7 @@ fun CategoryTableScreen(
     var deletingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
 
     val subtitle = if (uiState.isManager) {
-        "${user.fullName} • كل الساحات والموظفين (${rows.size} سجل)"
+        "${user.fullName} (${user.roleArabicLabel}) • كل الساحات والموظفين (${rows.size} سجل)"
     } else {
         val yardName = uiState.assignedYard?.name ?: "غير مخصصة"
         "${user.fullName} • مصاريفك فقط — $yardName (${rows.size} سجل)"
@@ -332,11 +333,7 @@ fun CategoryTableScreen(
                     }
                 }
 
-                val auditFilterLabel = when (filters.auditFilter) {
-                    AuditFilter.ALL -> "كل حالات التدقيق"
-                    AuditFilter.AUDITED -> "مدقق"
-                    AuditFilter.PENDING -> "غير مدقق"
-                }
+                val auditFilterLabel = "التدقيق: ${filters.auditFilter.arabicLabel}"
                 TableFilterDropdown(
                     label = auditFilterLabel,
                     options = AuditFilter.entries.map { it.arabicLabel to it },
@@ -556,10 +553,8 @@ fun CategoryTableScreen(
                             TableHeaderCell("التدقيق", ColAuditWidth, headerText)
                             HeaderDivider(headerText)
                             TableHeaderCell("تعديل", ColActionWidth, headerText)
-                            if (uiState.isManager) {
-                                HeaderDivider(headerText)
-                                TableHeaderCell("حذف", ColActionWidth, headerText)
-                            }
+                            HeaderDivider(headerText)
+                            TableHeaderCell("حذف", ColActionWidth, headerText)
                         }
 
                         // Data Rows
@@ -570,7 +565,7 @@ fun CategoryTableScreen(
                             Row(
                                 modifier = Modifier
                                     .background(rowBg)
-                                    .height(62.dp)
+                                    .height(72.dp)
                                     .testTag("table_row_${expense.id}"),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -612,16 +607,29 @@ fun CategoryTableScreen(
                                     width = ColWorkerWidth,
                                     fontWeight = FontWeight.Medium,
                                 )
-                                // Audit column: Manager can toggle checkmark; Worker sees read-only status
+                                // Audit column: both Managers can toggle; Yard sees read-only badge + auditor name & time
                                 CellVerticalDivider(dividerColor)
-                                Box(
-                                    modifier = Modifier.width(ColAuditWidth),
-                                    contentAlignment = Alignment.Center,
+                                Column(
+                                    modifier = Modifier
+                                        .width(ColAuditWidth)
+                                        .padding(horizontal = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
                                 ) {
                                     val auditBg = if (expense.isAudited) EditChipBg else PendingAuditBg
                                     val auditFg = if (expense.isAudited) EditChipText else PendingAuditText
                                     val auditIcon = if (expense.isAudited) Icons.Rounded.CheckCircle else Icons.Rounded.HourglassEmpty
-                                    val auditText = if (expense.isAudited) "مدقق ✓" else if (uiState.isManager) "تدقيق" else "بانتظار"
+                                    val auditText = if (expense.isAudited) "مدقق ✓" else if (uiState.isManager) "تأكيد مدقق" else "بانتظار التدقيق"
+                                    val auditMeta = if (expense.isAudited) {
+                                        buildList {
+                                            expense.auditedByName?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                            expense.auditedAt?.takeIf { it > 0L }?.let {
+                                                add(FormatUtils.formatTableDateTime(it).replace("\n", " "))
+                                            }
+                                        }.joinToString(" • ")
+                                    } else {
+                                        ""
+                                    }
                                     if (uiState.isManager) {
                                         Surface(
                                             modifier = Modifier
@@ -637,7 +645,7 @@ fun CategoryTableScreen(
                                                     modifier = Modifier
                                                         .clip(RoundedCornerShape(50))
                                                         .background(auditBg)
-                                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                                                 ) {
@@ -661,7 +669,7 @@ fun CategoryTableScreen(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(50))
                                                 .background(auditBg)
-                                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                                         ) {
@@ -679,16 +687,25 @@ fun CategoryTableScreen(
                                             )
                                         }
                                     }
+                                    if (auditMeta.isNotEmpty()) {
+                                        Text(
+                                            text = auditMeta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
-                                // Edit button available for Manager on all expenses and Worker on own yard
+                                // Edit & Delete available for Manager on all expenses and Yard on its own yard
                                 CellVerticalDivider(dividerColor)
+                                val canModify = uiState.isManager || expense.yardId == user.assignedYardId
                                 Box(
                                     modifier = Modifier.width(ColActionWidth),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    val canEdit = uiState.isManager ||
-                                        (expense.userId == user.id && expense.yardId == user.assignedYardId)
-                                    if (canEdit) {
+                                    if (canModify) {
                                         IconButton(
                                             onClick = { editingExpense = expense },
                                             modifier = Modifier.testTag("table_edit_expense_${expense.id}"),
@@ -710,13 +727,12 @@ fun CategoryTableScreen(
                                         }
                                     }
                                 }
-                                // Delete column strictly visible ONLY for Manager
-                                if (uiState.isManager) {
-                                    CellVerticalDivider(dividerColor)
-                                    Box(
-                                        modifier = Modifier.width(ColActionWidth),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
+                                CellVerticalDivider(dividerColor)
+                                Box(
+                                    modifier = Modifier.width(ColActionWidth),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (canModify) {
                                         IconButton(
                                             onClick = { deletingExpense = expense },
                                             modifier = Modifier.testTag("table_delete_expense_${expense.id}"),
@@ -814,40 +830,46 @@ fun CategoryTableScreen(
                 onEditExpense(expense.id, newCat, newAmountText, newNote)
                 editingExpense = null
             },
+            availableYardsForManager = if (uiState.isManager) uiState.yards else emptyList(),
+            onSaveWithYard = if (uiState.isManager && onEditExpenseWithYard != null) {
+                { newCat, newAmountText, newNote, yardId ->
+                    onEditExpenseWithYard(expense.id, newCat, newAmountText, newNote, yardId)
+                    editingExpense = null
+                }
+            } else {
+                null
+            },
         )
     }
 
-    // Strict Manager-only confirmation dialog with exact requested copy
-    if (uiState.isManager) {
-        deletingExpense?.let { expense ->
-            AlertDialog(
-                onDismissRequest = { deletingExpense = null },
-                title = { Text("تأكيد الحذف") },
-                text = {
-                    Text("هل انت متأكد من حذف هذا المصروف؟")
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onDeleteExpense(expense)
-                            deletingExpense = null
-                        },
-                        modifier = Modifier.testTag("confirm_table_delete_expense"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.delete_action),
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { deletingExpense = null }) {
-                        Text(stringResource(R.string.cancel_action))
-                    }
-                },
-            )
-        }
+    deletingExpense?.let { expense ->
+        AlertDialog(
+            onDismissRequest = { deletingExpense = null },
+            title = { Text("تأكيد الحذف") },
+            text = {
+                Text("هل انت متأكد من حذف هذا المصروف؟")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteExpense(expense)
+                        deletingExpense = null
+                    },
+                    modifier = Modifier.testTag("confirm_table_delete_expense"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.delete_action),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingExpense = null }) {
+                    Text(stringResource(R.string.cancel_action))
+                }
+            },
+        )
     }
 }
 

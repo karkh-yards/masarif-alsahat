@@ -58,6 +58,7 @@ data class UnifiedYardPdfSummaryRow(
     val gasOilTotal: Long,
     val foodTotal: Long,
     val repairTotal: Long,
+    val receiptsTotal: Long = 0L,
     val grandTotal: Long,
     val auditedCount: Int,
     val pendingCount: Int,
@@ -132,13 +133,14 @@ object ExpensePdfExporter {
     )
 
     private val unifiedColumns = listOf(
-        ColumnSpec("اسم الساحة", 132f),
-        ColumnSpec("بانزين (د.ع)", 106f),
-        ColumnSpec("كاز (د.ع)", 106f),
-        ColumnSpec("أكل وشرب (د.ع)", 106f),
-        ColumnSpec("تصليح (د.ع)", 106f),
-        ColumnSpec("المجموع الكلي (د.ع)", 128f),
-        ColumnSpec("التدقيق", 102f),
+        ColumnSpec("اسم الساحة", 110f),
+        ColumnSpec("بانزين (د.ع)", 92f),
+        ColumnSpec("كاز (د.ع)", 92f),
+        ColumnSpec("أكل وشرب (د.ع)", 92f),
+        ColumnSpec("تصليح (د.ع)", 92f),
+        ColumnSpec("وصولات (د.ع)", 96f),
+        ColumnSpec("المجموع الكلي (د.ع)", 114f),
+        ColumnSpec("التدقيق", 98f),
     )
 
     /**
@@ -239,7 +241,14 @@ object ExpensePdfExporter {
             rows = expenses.map { expense ->
                 val auditLabel = if (expense.isAudited) {
                     val auditor = expense.auditedByName?.takeIf { it.isNotBlank() }
-                    if (auditor != null) "مدقق ✓\n($auditor)" else "مدقق ✓"
+                    val timeText = expense.auditedAt?.takeIf { it > 0L }?.let {
+                        FormatUtils.formatTableDateTime(it).replace("\n", " ")
+                    }
+                    buildList {
+                        add("مدقق ✓")
+                        if (auditor != null) add(auditor)
+                        if (timeText != null) add(timeText)
+                    }.joinToString("\n")
                 } else {
                     "غير مدقق"
                 }
@@ -276,7 +285,14 @@ object ExpensePdfExporter {
             rows = items.map { entry ->
                 val auditLabel = if (entry.isAudited) {
                     val auditor = entry.auditedByName?.takeIf { it.isNotBlank() }
-                    if (auditor != null) "مدقق ✓\n($auditor)" else "مدقق ✓"
+                    val timeText = entry.auditedAt?.takeIf { it > 0L }?.let {
+                        FormatUtils.formatTableDateTime(it).replace("\n", " ")
+                    }
+                    buildList {
+                        add("مدقق ✓")
+                        if (auditor != null) add(auditor)
+                        if (timeText != null) add(timeText)
+                    }.joinToString("\n")
                 } else {
                     "غير مدقق"
                 }
@@ -303,12 +319,14 @@ object ExpensePdfExporter {
         val totalGasOil = summaries.sumOf { it.gasOilTotal }
         val totalFood = summaries.sumOf { it.foodTotal }
         val totalRepair = summaries.sumOf { it.repairTotal }
+        val totalReceipts = summaries.sumOf { it.receiptsTotal }
         val grandTotal = summaries.sumOf { it.grandTotal }
         val summaryLine =
             "بانزين: ${FormatUtils.formatIqd(totalBenzine)}   |   " +
                 "كاز: ${FormatUtils.formatIqd(totalGasOil)}   |   " +
                 "أكل وشرب: ${FormatUtils.formatIqd(totalFood)}   |   " +
-                "تصليح: ${FormatUtils.formatIqd(totalRepair)}"
+                "تصليح: ${FormatUtils.formatIqd(totalRepair)}   |   " +
+                "وصولات: ${FormatUtils.formatIqd(totalReceipts)}"
         return InternalPdfSpec(
             title = title,
             totalLabel = "المجموع الكلي لجميع الساحات",
@@ -323,6 +341,7 @@ object ExpensePdfExporter {
                     FormatUtils.formatIqd(row.gasOilTotal),
                     FormatUtils.formatIqd(row.foodTotal),
                     FormatUtils.formatIqd(row.repairTotal),
+                    FormatUtils.formatIqd(row.receiptsTotal),
                     FormatUtils.formatIqd(row.grandTotal),
                     "مدقق: ${row.auditedCount} / غير: ${row.pendingCount}",
                 )
@@ -333,7 +352,7 @@ object ExpensePdfExporter {
             breakdownLine = summaryLine,
             emptyMessage = "لا توجد مصاريف ضمن التصفية الحالية",
             boldColumnIndex = 0,
-            amountColumnIndex = 5,
+            amountColumnIndex = 6,
         )
     }
 
@@ -674,8 +693,8 @@ object ExpensePdfExporter {
             val paint = when {
                 idx == amountColumnIndex -> amountPaint
                 idx == boldColumnIndex -> boldPaint
-                idx == 6 && text.startsWith("مدقق:") -> regularPaint
-                idx == 6 -> if (text.startsWith("مدقق")) amountPaint else pendingAuditPaint
+                idx == cells.lastIndex && text.startsWith("مدقق:") -> regularPaint
+                idx == cells.lastIndex -> if (text.startsWith("مدقق")) amountPaint else pendingAuditPaint
                 else -> regularPaint
             }
             val layout = StaticLayout.Builder

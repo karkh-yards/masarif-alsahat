@@ -46,11 +46,17 @@ interface UserDao {
     @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
     fun observeUserById(id: Long): Flow<UserEntity?>
 
-    @Query("SELECT * FROM users WHERE username = :identifier OR phone = :identifier LIMIT 1")
+    @Query("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:identifier)) OR LOWER(TRIM(phone)) = LOWER(TRIM(:identifier)) LIMIT 1")
     suspend fun findByUsernameOrPhone(identifier: String): UserEntity?
+
+    @Query("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:username)) LIMIT 1")
+    suspend fun findByUsernameIgnoreCase(username: String): UserEntity?
 
     @Query("SELECT COUNT(*) FROM users")
     suspend fun countUsers(): Int
+
+    @Query("SELECT COUNT(*) FROM users WHERE role = :role")
+    suspend fun countByRole(role: String): Int
 
     @Query("SELECT COUNT(*) FROM users WHERE assignedYardId = :yardId AND role = 'WORKER'")
     suspend fun countWorkersInYard(yardId: Long): Int
@@ -60,6 +66,9 @@ interface UserDao {
 
     @Update
     suspend fun updateUser(user: UserEntity)
+
+    @Query("UPDATE users SET isActive = :isActive WHERE id = :id")
+    suspend fun setUserActive(id: Long, isActive: Boolean)
 
     @Delete
     suspend fun deleteUser(user: UserEntity)
@@ -79,6 +88,9 @@ interface ExpenseDao {
     @Query("SELECT * FROM expenses WHERE id = :id LIMIT 1")
     suspend fun getExpenseById(id: Long): ExpenseEntity?
 
+    @Query("SELECT * FROM expenses WHERE id = :id AND yardId = :yardId LIMIT 1")
+    suspend fun getExpenseByIdAndYard(id: Long, yardId: Long): ExpenseEntity?
+
     @Query("SELECT COUNT(*) FROM expenses WHERE yardId = :yardId")
     suspend fun countExpensesForYard(yardId: Long): Int
 
@@ -88,8 +100,24 @@ interface ExpenseDao {
     @Update
     suspend fun updateExpense(expense: ExpenseEntity)
 
+    @Query("UPDATE expenses SET category = :category, amountIqd = :amountIqd, note = :note, isAudited = 0, auditedByName = NULL, auditedAt = NULL, updatedAt = :updatedAt WHERE id = :id AND yardId = :yardId")
+    suspend fun updateExpenseForYard(
+        id: Long,
+        yardId: Long,
+        category: String,
+        amountIqd: Long,
+        note: String,
+        updatedAt: Long,
+    ): Int
+
+    @Query("UPDATE expenses SET yardId = :yardId, yardNameSnapshot = :yardNameSnapshot, isAudited = 0, auditedByName = NULL, auditedAt = NULL, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun assignExpenseToYard(id: Long, yardId: Long, yardNameSnapshot: String, updatedAt: Long): Int
+
     @Delete
     suspend fun deleteExpense(expense: ExpenseEntity)
+
+    @Query("DELETE FROM expenses WHERE id = :id AND yardId = :yardId")
+    suspend fun deleteExpenseByIdAndYard(id: Long, yardId: Long): Int
 
     @Query("DELETE FROM expenses WHERE yardId = :yardId")
     suspend fun deleteExpensesForYard(yardId: Long)
@@ -104,6 +132,9 @@ interface ExpenseDao {
 interface ReceivedAmountDao {
     @Query("SELECT * FROM received_amounts ORDER BY createdAt DESC")
     fun observeAllReceivedAmounts(): Flow<List<ReceivedAmountEntity>>
+
+    @Query("SELECT * FROM received_amounts WHERE yardId = :yardId ORDER BY createdAt DESC")
+    fun observeReceivedAmountsForYard(yardId: Long): Flow<List<ReceivedAmountEntity>>
 
     @Query("SELECT * FROM received_amounts WHERE id = :id LIMIT 1")
     suspend fun getReceivedAmountById(id: Long): ReceivedAmountEntity?

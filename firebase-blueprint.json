@@ -19,8 +19,8 @@
         },
         "role": {
           "type": "string",
-          "enum": ["MANAGER", "WORKER"],
-          "description": "Application role. MANAGER is restricted to bootstrapped manager."
+          "enum": ["MANAGER", "EXECUTIVE_MANAGER", "WORKER"],
+          "description": "Application role. MANAGER and EXECUTIVE_MANAGER hold full app permissions."
         },
         "assignedYardId": {
           "type": "integer",
@@ -104,7 +104,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL"],
+          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL", "RECEIPTS"],
           "description": "Expense category."
         },
         "amountIqd": {
@@ -262,7 +262,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL"],
+          "enum": ["FOOD", "REPAIR", "BENZINE", "GAS_OIL", "RECEIPTS"],
           "description": "Expense category."
         },
         "amountIqd": {
@@ -301,6 +301,37 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "YardAccount": {
+      "title": "YardAccount",
+      "description": "Manager-controlled yard login account storing PBKDF2-hashed passwords only.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Manager Firebase Auth UID." },
+        "numericId": { "type": "integer", "description": "Stable numeric account ID." },
+        "username": { "type": "string", "description": "Unique trimmed login username." },
+        "displayName": { "type": "string", "description": "Display name for the yard account." },
+        "role": { "type": "string", "enum": ["MANAGER", "EXECUTIVE_MANAGER", "WORKER"] },
+        "assignedYardId": { "type": "integer", "description": "Assigned yard ID for worker accounts." },
+        "phone": { "type": "string", "description": "Optional phone identifier." },
+        "passwordHash": { "type": "string", "description": "PBKDF2WithHmacSHA256 Base64 hash." },
+        "passwordSalt": { "type": "string", "description": "Base64 random salt." },
+        "isActive": { "type": "boolean", "description": "Whether account login is enabled." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "numericId",
+        "username",
+        "displayName",
+        "role",
+        "passwordHash",
+        "passwordSalt",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -323,6 +354,10 @@
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },
       "description": "Expense notifications for manager review."
+    },
+    "/yard_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/YardAccount" },
+      "description": "Manager-controlled yard login accounts with PBKDF2-hashed credentials only."
     }
   }
 }

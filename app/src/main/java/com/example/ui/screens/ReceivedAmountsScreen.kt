@@ -129,7 +129,7 @@ fun ReceivedAmountsScreen(
         }
         ReceivedPdfReportRequest(
             filterSummary = "$sourceLabel • $yardLabel • $dateLabel • $auditLabel",
-            printedByName = user.fullName,
+            printedByName = user.displayNameWithRole,
             items = items,
             exchangeTotal = items
                 .filter { it.source == ReceivedSource.EXCHANGE.name }

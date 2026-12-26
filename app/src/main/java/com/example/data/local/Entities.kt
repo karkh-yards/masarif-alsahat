@@ -77,7 +77,7 @@ data class UserEntity(
     val createdAt: Long = System.currentTimeMillis(),
 ) {
     val isGeneralManager: Boolean
-        get() = role == UserRole.MANAGER.name || fullName.trim().contains("خضير")
+        get() = role == UserRole.MANAGER.name || fullName.trim().contains("غسان") || fullName.trim().contains("خضير")
 
     val isExecutiveManager: Boolean
         get() = role == UserRole.EXECUTIVE_MANAGER.name
@@ -85,12 +85,18 @@ data class UserEntity(
     val isManager: Boolean
         get() = isGeneralManager || isExecutiveManager
 
+    val needsPasswordSetup: Boolean
+        get() = passwordHash.isBlank() || passwordSalt.isBlank()
+
     val roleArabicLabel: String
         get() = when {
             isGeneralManager -> "مدير عام"
             isExecutiveManager -> "مدير تنفيذي"
             else -> "حساب ساحة"
         }
+
+    val displayNameWithRole: String
+        get() = if (isManager) "$fullName ($roleArabicLabel)" else fullName
 }
 
 @Entity(

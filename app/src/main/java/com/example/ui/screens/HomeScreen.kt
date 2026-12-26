@@ -291,6 +291,47 @@ fun HomeScreen(
                 }
             }
 
+            val pendingManagers = if (uiState.isManager) {
+                uiState.managers.filter { it.needsPasswordSetup }
+            } else {
+                emptyList()
+            }
+            if (pendingManagers.isNotEmpty()) {
+                val names = pendingManagers.joinToString("، ") { "${it.fullName} (${it.roleArabicLabel})" }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenManage)
+                        .testTag("pending_manager_password_banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "يرجى تعيين رمز الدخول لـ $names من صفحة إدارة الحسابات",
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
 
             // Today Grand Total Hero Banner for Manager
@@ -1015,7 +1056,7 @@ private fun WorkerLockedYardCard(
                     text = if (yard != null) {
                         stringResource(R.string.assigned_yard_hint)
                     } else {
-                        "يرجى التواصل مع المدير خضير لتخصيص ساحة"
+                        "يرجى التواصل مع المدير العام لتخصيص ساحة"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

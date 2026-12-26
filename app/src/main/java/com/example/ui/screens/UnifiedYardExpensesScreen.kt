@@ -146,7 +146,7 @@ fun UnifiedYardExpensesScreen(
                 "مجموع مصاريف الموظف (${user.fullName})"
             },
             filterSummary = "$yardLabel • $dateLabel • $auditLabel",
-            printedByName = user.fullName,
+            printedByName = user.displayNameWithRole,
             summaries = summaries.map { s ->
                 UnifiedYardPdfSummaryRow(
                     yardName = s.yardName,

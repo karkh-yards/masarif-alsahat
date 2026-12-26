@@ -4,10 +4,10 @@
     <string name="currency_iqd">د.ع</string>
     <string name="login_title">تسجيل الدخول</string>
     <string name="login_subtitle">أدخل بيانات حسابك للمتابعة</string>
-    <string name="login_username_label">رقم الهاتف أو اسم المستخدم</string>
-    <string name="login_username_hint">مثال: خضير أو 07701234567</string>
-    <string name="login_password_label">كلمة السر</string>
-    <string name="login_password_hint">أدخل كلمة السر</string>
+    <string name="login_username_label">اسم المستخدم</string>
+    <string name="login_username_hint">أدخل اسم المستخدم</string>
+    <string name="login_password_label">الرمز</string>
+    <string name="login_password_hint">أدخل الرمز</string>
     <string name="login_button">تسجيل الدخول</string>
     <string name="logout_button">خروج</string>
     <string name="role_manager">مدير</string>
@@ -56,7 +56,7 @@
     <string name="cd_open_log">فتح سجل المصاريف</string>
     <string name="cd_open_notifications">فتح إشعارات المدير</string>
     <string name="cd_back">رجوع</string>
-    <string name="cd_toggle_password">إظهار أو إخفاء كلمة السر</string>
+    <string name="cd_toggle_password">إظهار أو إخفاء الرمز</string>
     <string name="cd_logout">تسجيل الخروج</string>
     <string name="receipts_totals_title">مجموع وصولات</string>
     <string name="iron_amounts_label">مبالغ الحديد</string>

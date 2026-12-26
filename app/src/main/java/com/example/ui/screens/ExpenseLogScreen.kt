@@ -148,7 +148,7 @@ fun ExpenseLogScreen(
             title = "سجل المصاريف الشامل",
             totalLabel = "المجموع الكلي",
             filterSummary = "$yardLabel • $typeLabel • $dateLabel • $auditLabel",
-            printedByName = user.fullName,
+            printedByName = user.displayNameWithRole,
             expenses = filteredExpenses,
             yardBreakdown = breakdown,
             fileSlug = "expense_log",

@@ -180,7 +180,8 @@ class YardAuthPermissionsRobolectricTest {
             }
         }
 
-        composeRule.onNodeWithText("اسم المستخدم أو كلمة السر غير صحيحة").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("اسم المستخدم أو الرمز غير صحيح").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("switch_google_account_button").assertDoesNotExist()
         composeRule.onNodeWithTag("username_input").performScrollTo().performTextReplacement("yard_intl")
         composeRule.onNodeWithTag("password_input").performScrollTo().performTextReplacement("1234")
         composeRule.onNodeWithTag("yard_login_button").performScrollTo().performClick()

@@ -143,7 +143,7 @@ fun CategoryTableScreen(
             title = category.tableTitle(),
             totalLabel = category.tableTotalPrefix(),
             filterSummary = "$yardLabel • $dateLabel • $auditLabel",
-            printedByName = user.fullName,
+            printedByName = user.displayNameWithRole,
             expenses = rows,
             fileSlug = category.name.lowercase(),
         )

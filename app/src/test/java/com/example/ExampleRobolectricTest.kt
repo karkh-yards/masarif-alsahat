@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.firebase.FirebaseService
 import com.google.firebase.FirebaseApp
@@ -43,8 +44,15 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `login screen renders google sign in button on startup`() {
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("google_sign_in_button").assertIsDisplayed()
+    fun `app opens directly to username and code login screen without google sign in`() {
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasTestTag("username_input"))
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("username_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("password_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("yard_login_button").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("google_sign_in_button").assertDoesNotExist()
+        composeRule.onNodeWithTag("switch_google_account_button").assertDoesNotExist()
     }
 }

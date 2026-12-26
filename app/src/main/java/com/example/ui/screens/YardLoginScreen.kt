@@ -27,7 +27,6 @@ import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -40,7 +39,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,7 +68,6 @@ fun YardLoginScreen(
     errorMessage: String?,
     onLogin: (username: String, password: String) -> Unit,
     onClearError: () -> Unit,
-    onSwitchGoogleAccount: (() -> Unit)? = null,
 ) {
     var username by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
@@ -164,15 +161,6 @@ fun YardLoginScreen(
                         textAlign = TextAlign.Center,
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = "أدخل اسم المستخدم وكلمة السر الخاصة بالمدير العام أو الساحة للمتابعة",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-
                     Spacer(modifier = Modifier.height(20.dp))
 
                     OutlinedTextField(
@@ -181,8 +169,8 @@ fun YardLoginScreen(
                             username = it
                             if (errorMessage != null) onClearError()
                         },
-                        label = { Text("اسم المستخدم") },
-                        placeholder = { Text("أدخل اسم المستخدم") },
+                        label = { Text(stringResource(R.string.login_username_label)) },
+                        placeholder = { Text(stringResource(R.string.login_username_hint)) },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Rounded.Person,
@@ -327,48 +315,6 @@ fun YardLoginScreen(
                             )
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Security,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "كلمات السر محفوظة مشفرة بالكامل، وكل ساحة ترى مصاريفها فقط.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (onSwitchGoogleAccount != null) {
-                Spacer(modifier = Modifier.height(12.dp))
-                TextButton(
-                    onClick = onSwitchGoogleAccount,
-                    modifier = Modifier.testTag("switch_google_account_button"),
-                ) {
-                    Text(
-                        text = "تبديل حساب Google السحابي",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 

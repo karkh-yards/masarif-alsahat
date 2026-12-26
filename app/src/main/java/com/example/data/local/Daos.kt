@@ -49,8 +49,19 @@ interface UserDao {
     @Query("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:identifier)) OR LOWER(TRIM(phone)) = LOWER(TRIM(:identifier)) LIMIT 1")
     suspend fun findByUsernameOrPhone(identifier: String): UserEntity?
 
+    @Query(
+        "SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:identifier)) " +
+            "OR LOWER(TRIM(phone)) = LOWER(TRIM(:identifier)) " +
+            "OR (role IN ('MANAGER', 'EXECUTIVE_MANAGER') AND LOWER(TRIM(fullName)) = LOWER(TRIM(:identifier))) " +
+            "LIMIT 1",
+    )
+    suspend fun findByLoginIdentifier(identifier: String): UserEntity?
+
     @Query("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:username)) LIMIT 1")
     suspend fun findByUsernameIgnoreCase(username: String): UserEntity?
+
+    @Query("SELECT * FROM users WHERE role = :role ORDER BY id ASC LIMIT 1")
+    suspend fun getFirstByRole(role: String): UserEntity?
 
     @Query("SELECT COUNT(*) FROM users")
     suspend fun countUsers(): Int

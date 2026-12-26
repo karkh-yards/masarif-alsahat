@@ -383,13 +383,17 @@ private fun ManagersSectionCard(
             }
 
             managers.forEach { manager ->
+                val needsSetup = manager.needsPasswordSetup
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("manage_manager_${manager.id}"),
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    border = BorderStroke(
+                        1.dp,
+                        if (needsSetup) PendingAuditText.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant,
+                    ),
                 ) {
                     Column(
                         modifier = Modifier
@@ -418,12 +422,23 @@ private fun ManagersSectionCard(
                                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                     )
+                                    if (needsSetup) {
+                                        PillBadge(
+                                            text = "بانتظار تعيين الرمز",
+                                            containerColor = PendingAuditBg,
+                                            contentColor = PendingAuditText,
+                                        )
+                                    }
                                 }
                                 Text(
-                                    text = "اسم المستخدم: ${manager.username} • كلمة السر مشفرة",
+                                    text = if (needsSetup) {
+                                        "اسم المستخدم: ${manager.username} • يرجى تعيين رمز الدخول الآن"
+                                    } else {
+                                        "اسم المستخدم: ${manager.username} • الرمز مشفر"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
+                                    color = if (needsSetup) PendingAuditText else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -433,11 +448,11 @@ private fun ManagersSectionCard(
                             horizontalArrangement = Arrangement.End,
                         ) {
                             ActionPillButton(
-                                text = "تغيير كلمة السر",
+                                text = if (needsSetup) "تعيين الرمز" else "تغيير الرمز",
                                 icon = Icons.Rounded.LockReset,
                                 onClick = { onEditPassword(manager) },
-                                containerColor = EditChipBg,
-                                contentColor = EditChipText,
+                                containerColor = if (needsSetup) PendingAuditBg else EditChipBg,
+                                contentColor = if (needsSetup) PendingAuditText else EditChipText,
                                 modifier = Modifier.testTag("edit_manager_password_${manager.id}"),
                             )
                         }
@@ -459,18 +474,26 @@ private fun EditManagerPasswordDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("تغيير كلمة سر ${manager.roleArabicLabel}") },
+        title = {
+            Text(
+                if (manager.needsPasswordSetup) {
+                    "تعيين رمز ${manager.fullName} (${manager.roleArabicLabel})"
+                } else {
+                    "تغيير رمز ${manager.fullName} (${manager.roleArabicLabel})"
+                },
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "الحساب: ${manager.fullName} (${manager.username})",
+                    text = "اسم المستخدم: ${manager.username}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = newPassword,
                     onValueChange = { newPassword = it },
-                    label = { Text("كلمة السر الجديدة") },
+                    label = { Text("الرمز الجديد") },
                     placeholder = { Text("4 أحرف أو أرقام على الأقل") },
                     singleLine = true,
                     visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),

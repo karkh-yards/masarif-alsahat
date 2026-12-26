@@ -14,7 +14,6 @@ import com.example.data.local.YardEntity
 import com.example.data.repository.RepoResult
 import com.example.data.repository.YardExpenseRepository
 import com.example.util.FormatUtils
-import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -462,7 +461,6 @@ private data class DataBundle(
 
 class MainViewModel(
     private val repository: YardExpenseRepository,
-    private val firebaseUser: FirebaseUser,
 ) : ViewModel() {
 
     private val transientState = MutableStateFlow(LocalTransientState())
@@ -557,7 +555,7 @@ class MainViewModel(
 
     init {
         viewModelScope.launch {
-            when (val result = repository.prepareCloudContext(firebaseUser)) {
+            when (val result = repository.initializeLocalSession()) {
                 is RepoResult.Success -> {
                     transientState.value = transientState.value.copy(
                         isReady = true,
@@ -566,7 +564,7 @@ class MainViewModel(
                 }
 
                 is RepoResult.Error -> {
-                    repository.ensureSeeded(firebaseUser)
+                    repository.ensureSeeded()
                     transientState.value = transientState.value.copy(
                         isReady = true,
                     )
@@ -644,7 +642,7 @@ class MainViewModel(
     fun loginWithCredentials(username: String, password: String) {
         viewModelScope.launch {
             transientState.value = transientState.value.copy(isBusy = true, loginError = null)
-            when (val result = repository.loginWithCredentials(username, password, firebaseUser)) {
+            when (val result = repository.loginWithCredentials(username, password)) {
                 is RepoResult.Success -> {
                     transientState.value = LocalTransientState(
                         isReady = true,
@@ -1219,7 +1217,7 @@ class MainViewModel(
         viewModelScope.launch {
             when (val result = repository.updateManagerPassword(actor, targetManager, newPassword)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث كلمة سر ${targetManager.roleArabicLabel} بنجاح"))
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث رمز ${targetManager.fullName} (${targetManager.roleArabicLabel}) بنجاح"))
                 }
 
                 is RepoResult.Error -> {

@@ -15,6 +15,8 @@ class ExampleUnitTest {
 
     @Test
     fun testManagerYardResolution() {
+        assertNull(FirebaseService.resolveYardIdForUser("غسان"))
+        assertNull(FirebaseService.resolveYardIdForUser("عبدالله"))
         assertNull(FirebaseService.resolveYardIdForUser("خضير"))
         assertEquals(1L, FirebaseService.resolveYardIdForUser("أبو حيدر"))
         assertEquals(2L, FirebaseService.resolveYardIdForUser("كاظم"))

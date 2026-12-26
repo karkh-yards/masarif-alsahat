@@ -25,9 +25,6 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -183,7 +180,7 @@ object FirebaseService {
 
     /**
      * Ensures FirebaseApp is initialized idempotently using google-services.json resources.
-     * Never throws; captures any Throwable so the app can still show LoginScreen with an error.
+     * Never throws; captures any Throwable so the app stays usable with local login.
      */
     @Synchronized
     fun ensureInitialized(context: Context): FirebaseApp? {
@@ -449,7 +446,7 @@ object FirebaseService {
 
     fun resolveYardIdForUser(fullName: String): Long? {
         return when {
-            fullName.contains("خضير") -> null
+            fullName.contains("غسان") || fullName.contains("عبدالله") || fullName.contains("خضير") -> null
             fullName.contains("حيدر") -> 1L
             fullName.contains("كاظم") -> 2L
             fullName.contains("جاسم") -> 3L
@@ -457,14 +454,6 @@ object FirebaseService {
             else -> 1L
         }
     }
-}
-
-fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-        trySend(firebaseAuth.currentUser)
-    }
-    addAuthStateListener(listener)
-    awaitClose { removeAuthStateListener(listener) }
 }
 
 suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { cont ->

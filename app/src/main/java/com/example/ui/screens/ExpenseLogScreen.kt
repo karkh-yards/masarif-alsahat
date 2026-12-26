@@ -172,9 +172,20 @@ fun ExpenseLogScreen(
                 subtitle = subtitle,
                 onBack = onBack,
                 trailing = {
+                    val liveCloud = uiState.isCloudConnected
                     PillBadge(
-                        text = stringResource(R.string.saved_locally_badge),
+                        text = if (liveCloud) "مباشر • سحابي" else "غير متصل",
                         leadingIcon = Icons.Rounded.CheckCircle,
+                        containerColor = if (liveCloud) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        contentColor = if (liveCloud) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        },
                     )
                 },
             )

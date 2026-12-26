@@ -52,6 +52,7 @@ class LocalOnlyAuthManagersRobolectricTest {
 
     @After
     fun tearDown() {
+        repo.stopListening(clearData = true)
         db.close()
     }
 

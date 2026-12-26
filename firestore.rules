@@ -164,12 +164,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && isBootstrappedManager();
     }
 
-    // Yards (isolated by ownerUid or bootstrapped manager)
+    // Yards catalog (non-PII names & numericIds readable by all signed-in users so every account uses identical yardId values; writes strictly manager-only)
     match /yards/{yardId} {
-      allow get: if isSignedIn() && isValidId(yardId) &&
-        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
-      allow list: if isSignedIn() &&
-        (resource.data.ownerUid == request.auth.uid || isBootstrappedManager());
+      allow get: if isSignedIn() && isValidId(yardId);
+      allow list: if isSignedIn();
 
       allow create: if isSignedIn() && isValidId(yardId) &&
         isValidYard(incoming()) &&

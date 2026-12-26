@@ -67,7 +67,10 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.YardEntity
+import com.example.data.repository.CloudSyncStatus
 import com.example.ui.YardExpensesUiState
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
 import com.example.ui.components.AppLogoBadge
 import com.example.ui.components.CategorySelectorGrid
 import com.example.ui.components.PillBadge
@@ -104,6 +107,7 @@ fun HomeScreen(
     onScrapAmountChange: (String) -> Unit,
     onNoteChange: (String) -> Unit,
     onSaveExpense: () -> Unit,
+    onConnectCloud: () -> Unit = {},
 ) {
     val user = uiState.currentUser ?: return
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
@@ -330,6 +334,102 @@ fun HomeScreen(
                         )
                     }
                 }
+            }
+
+            // Live Cloud Sync Banner (honest status + one-tap secure Google Cloud connection)
+            val syncState = uiState.cloudSyncState
+            when (syncState.status) {
+                CloudSyncStatus.DISCONNECTED, CloudSyncStatus.ERROR -> {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .testTag("cloud_sync_warning_banner"),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudOff,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = syncState.message
+                                        ?: "المزامنة السحابية غير متصلة حالياً.",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Button(
+                                onClick = onConnectCloud,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("connect_cloud_button"),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                            ) {
+                                Text(
+                                    text = "ربط السحابة (Google)",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                )
+                            }
+                        }
+                    }
+                }
+                CloudSyncStatus.CONNECTED_MANAGER, CloudSyncStatus.CONNECTED_SCOPED -> {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp)
+                            .testTag("cloud_sync_live_banner"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (syncState.isCloudManager) {
+                                    "مزامنة سحابية مباشرة • الكل مرئي للمدير"
+                                } else {
+                                    "مزامنة سحابية مباشرة • مصاريفك تصل للمدير فوراً"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                CloudSyncStatus.OFFLINE_LOCAL_ONLY -> Unit
             }
 
             Spacer(modifier = Modifier.height(6.dp))

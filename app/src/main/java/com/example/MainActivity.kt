@@ -51,6 +51,14 @@ import com.example.ui.screens.YardLoginScreen
 import com.example.ui.theme.YardExpensesTheme
 import kotlinx.coroutines.flow.collectLatest
 
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import com.example.data.firebase.CloudAuthResult
+import com.example.data.firebase.GoogleCloudAuthHelper
+import com.example.util.FormatUtils
+import com.example.util.NotificationAlertPlayer
+import kotlinx.coroutines.launch
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,6 +82,8 @@ private fun YardExpensesApp(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val viewModel: MainViewModel = viewModel(
         factory = viewModelFactory {
             initializer {
@@ -84,6 +94,10 @@ private fun YardExpensesApp(
                     database = AppDatabase.getInstance(app),
                     firestore = runCatching { FirebaseService.getFirestoreOrNull(app) }.getOrNull(),
                     auth = runCatching { FirebaseService.getAuthOrNull(app) }.getOrNull(),
+                    requireCloudSync = true,
+                    onNewNotificationAlert = { notification ->
+                        NotificationAlertPlayer.playNewExpenseSound(app)
+                    },
                 )
                 MainViewModel(repo)
             }
@@ -103,6 +117,38 @@ private fun YardExpensesApp(
                         message = event.message,
                         duration = SnackbarDuration.Short,
                     )
+                }
+                is UiEvent.PlayNotificationAlert -> {
+                    NotificationAlertPlayer.playNewExpenseSound(context)
+                    lastMessageIsError = false
+                    snackbarHostState.showSnackbar(
+                        message = "مصروف جديد: ${FormatUtils.formatIqd(event.notification.amountIqd)} من ${event.notification.yardName} (${event.notification.userName})",
+                        duration = SnackbarDuration.Short,
+                    )
+                }
+            }
+        }
+    }
+
+    val connectCloudAccount: () -> Unit = {
+        val auth = runCatching { FirebaseService.getAuthOrNull(context) }.getOrNull()
+        if (auth == null) {
+            viewModel.showMessage(
+                FirebaseService.getLastInitError() ?: "تعذر تهيئة خدمة المصادقة السحابية Firebase",
+                isError = true,
+            )
+        } else {
+            scope.launch {
+                when (val res = GoogleCloudAuthHelper.signInWithGoogle(context, auth)) {
+                    is CloudAuthResult.Success -> {
+                        val label = res.user.email ?: "حساب Google"
+                        viewModel.onCloudAuthChanged("تم ربط المزامنة السحابية بنجاح ($label)")
+                    }
+                    is CloudAuthResult.Error -> {
+                        if (!res.cancelled) {
+                            viewModel.showMessage(res.message, isError = true)
+                        }
+                    }
                 }
             }
         }
@@ -156,6 +202,7 @@ private fun YardExpensesApp(
                         onScrapAmountChange = viewModel::updateHomeScrapAmount,
                         onNoteChange = viewModel::updateHomeNote,
                         onSaveExpense = viewModel::saveExpense,
+                        onConnectCloud = connectCloudAccount,
                     )
 
                     AppScreen.CATEGORY_TABLE.name -> CategoryTableScreen(

@@ -362,3 +362,42 @@ test("Supports RECEIPTS category, EXECUTIVE_MANAGER role, and forces audit clear
   );
 });
 
+test("Signed-in workers can read shared yards catalog; only manager can modify yards", async () => {
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+
+  await assertSucceeds(
+    managerDb.collection("yards").doc("3").set({
+      ownerUid: MANAGER_UID,
+      numericId: 3,
+      name: "ساحة الصناعي",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Worker reads shared yard catalog with identical numericId
+  await assertSucceeds(workerADb.collection("yards").get());
+  await assertSucceeds(workerADb.collection("yards").doc("3").get());
+
+  // Worker cannot create, rename, or delete yards
+  await assertFails(
+    workerADb.collection("yards").doc("99").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 99,
+      name: "ساحة مزورة",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    workerADb.collection("yards").doc("3").update({
+      name: "اسم مزور",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(workerADb.collection("yards").doc("3").delete());
+});
+
+

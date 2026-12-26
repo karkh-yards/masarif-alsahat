@@ -326,31 +326,78 @@ object FirebaseService {
         return jsonString
     }
 
+    private fun readLong(doc: DocumentSnapshot, field: String, default: Long = 0L): Long {
+        val raw = doc.get(field) ?: return default
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> com.example.util.FormatUtils.convertArabicDigitsToLatin(raw.trim())
+                .toLongOrNull() ?: default
+            else -> default
+        }
+    }
+
+    private fun readString(doc: DocumentSnapshot, field: String, default: String = ""): String {
+        val raw = doc.get(field) ?: return default
+        return when (raw) {
+            is String -> raw.trim()
+            else -> raw.toString().trim()
+        }
+    }
+
+    private fun readBoolean(doc: DocumentSnapshot, field: String, default: Boolean = false): Boolean {
+        return (doc.get(field) as? Boolean) ?: default
+    }
+
+    private fun readTimestampMillis(
+        doc: DocumentSnapshot,
+        field: String,
+    ): Long? {
+        val raw = runCatching {
+            doc.getTimestamp(field, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        }.getOrNull()
+        if (raw != null) return raw.toDate().time
+        val fallback = doc.get(field) ?: return null
+        return when (fallback) {
+            is Timestamp -> fallback.toDate().time
+            is Number -> fallback.toLong()
+            else -> null
+        }
+    }
+
     fun docToExpense(doc: DocumentSnapshot): ExpenseEntity? {
         return try {
-            val dto = doc.toObject(
-                FirestoreExpense::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            ) ?: return null
-            val safeCategory = ExpenseCategory.entries.firstOrNull { it.name == dto.category }
+            if (!doc.exists()) return null
+            val rawCategory = readString(doc, "category", ExpenseCategory.FOOD.name)
+            val safeCategory = ExpenseCategory.entries.firstOrNull { it.name == rawCategory }
                 ?: ExpenseCategory.FOOD
-            val createdMillis = (dto.createdAt ?: dto.updatedAt)?.toDate()?.time
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
                 ?: System.currentTimeMillis()
-            val updatedMillis = dto.updatedAt?.toDate()?.time ?: createdMillis
-            val id = if (dto.numericId > 0L) dto.numericId else safeNumericIdFromDocId(doc.id)
+            val updatedMillis = readTimestampMillis(doc, "updatedAt") ?: createdMillis
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val yardId = readLong(doc, "yardId", 1L).coerceAtLeast(1L)
+            val userId = readLong(doc, "userId", 1L).coerceAtLeast(1L)
+            val amountIqd = readLong(doc, "amountIqd", 0L).coerceAtLeast(0L)
+            val yardName = readString(doc, "yardNameSnapshot").ifBlank { "ساحة" }
+            val userName = readString(doc, "userNameSnapshot")
+            val note = readString(doc, "note")
+            val audited = readBoolean(doc, "audited", false)
+            val auditedByName = readString(doc, "auditedByName").ifBlank { null }
+            val auditedAt = readTimestampMillis(doc, "auditedAt")
 
             ExpenseEntity(
                 id = id,
-                yardId = dto.yardId.coerceAtLeast(1L),
-                userId = dto.userId.coerceAtLeast(1L),
-                yardNameSnapshot = dto.yardNameSnapshot.ifBlank { "ساحة" },
-                userNameSnapshot = dto.userNameSnapshot,
+                yardId = yardId,
+                userId = userId,
+                yardNameSnapshot = yardName,
+                userNameSnapshot = userName,
                 category = safeCategory.name,
-                amountIqd = dto.amountIqd.coerceAtLeast(0L),
-                note = dto.note,
-                isAudited = dto.audited,
-                auditedByName = dto.auditedByName,
-                auditedAt = dto.auditedAt?.toDate()?.time,
+                amountIqd = amountIqd,
+                note = note,
+                isAudited = audited,
+                auditedByName = auditedByName,
+                auditedAt = auditedAt,
                 createdAt = createdMillis,
                 updatedAt = updatedMillis,
             )
@@ -362,28 +409,37 @@ object FirebaseService {
 
     fun docToReceivedAmount(doc: DocumentSnapshot): ReceivedAmountEntity? {
         return try {
-            val dto = doc.toObject(
-                FirestoreReceivedAmount::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            ) ?: return null
-            val safeSource = ReceivedSource.entries.firstOrNull { it.name == dto.source }
+            if (!doc.exists()) return null
+            val rawSource = readString(doc, "source", ReceivedSource.EXCHANGE.name)
+            val safeSource = ReceivedSource.entries.firstOrNull { it.name == rawSource }
                 ?: ReceivedSource.EXCHANGE
-            val createdMillis = (dto.createdAt ?: dto.updatedAt)?.toDate()?.time
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
                 ?: System.currentTimeMillis()
-            val id = if (dto.numericId > 0L) dto.numericId else safeNumericIdFromDocId(doc.id)
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val yardId = readLong(doc, "yardId", 1L).coerceAtLeast(1L)
+            val userId = readLong(doc, "userId", 1L).coerceAtLeast(1L)
+            val amountIqd = readLong(doc, "amountIqd", 0L).coerceAtLeast(0L)
+            val yardName = readString(doc, "yardNameSnapshot").ifBlank { "ساحة" }
+            val userName = readString(doc, "userNameSnapshot")
+            val note = readString(doc, "note")
+            val audited = readBoolean(doc, "audited", false)
+            val auditedByName = readString(doc, "auditedByName").ifBlank { null }
+            val auditedAt = readTimestampMillis(doc, "auditedAt")
 
             ReceivedAmountEntity(
                 id = id,
-                yardId = dto.yardId.coerceAtLeast(1L),
-                userId = dto.userId.coerceAtLeast(1L),
-                yardNameSnapshot = dto.yardNameSnapshot.ifBlank { "ساحة" },
-                userNameSnapshot = dto.userNameSnapshot,
+                yardId = yardId,
+                userId = userId,
+                yardNameSnapshot = yardName,
+                userNameSnapshot = userName,
                 source = safeSource.name,
-                amountIqd = dto.amountIqd.coerceAtLeast(0L),
-                note = dto.note,
-                isAudited = dto.audited,
-                auditedByName = dto.auditedByName,
-                auditedAt = dto.auditedAt?.toDate()?.time,
+                amountIqd = amountIqd,
+                note = note,
+                isAudited = audited,
+                auditedByName = auditedByName,
+                auditedAt = auditedAt,
                 createdAt = createdMillis,
             )
         } catch (e: Exception) {
@@ -394,25 +450,27 @@ object FirebaseService {
 
     fun docToNotification(doc: DocumentSnapshot): NotificationEntity? {
         return try {
-            val dto = doc.toObject(
-                FirestoreNotification::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            ) ?: return null
-            val safeCategory = ExpenseCategory.entries.firstOrNull { it.name == dto.category }
+            if (!doc.exists()) return null
+            val rawCategory = readString(doc, "category", ExpenseCategory.FOOD.name)
+            val safeCategory = ExpenseCategory.entries.firstOrNull { it.name == rawCategory }
                 ?: ExpenseCategory.FOOD
-            val createdMillis = (dto.createdAt ?: dto.updatedAt)?.toDate()?.time
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
                 ?: System.currentTimeMillis()
-            val id = if (dto.numericId > 0L) dto.numericId else safeNumericIdFromDocId(doc.id)
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val yardId = readLong(doc, "yardId", 1L).coerceAtLeast(1L)
+            val amountIqd = readLong(doc, "amountIqd", 0L).coerceAtLeast(0L)
 
             NotificationEntity(
                 id = id,
-                yardId = dto.yardId.coerceAtLeast(1L),
-                yardName = dto.yardName,
-                userName = dto.userName,
+                yardId = yardId,
+                yardName = readString(doc, "yardName"),
+                userName = readString(doc, "userName"),
                 category = safeCategory.name,
-                amountIqd = dto.amountIqd.coerceAtLeast(0L),
-                note = dto.note,
-                isRead = dto.read,
+                amountIqd = amountIqd,
+                note = readString(doc, "note"),
+                isRead = readBoolean(doc, "read", false),
                 createdAt = createdMillis,
             )
         } catch (e: Exception) {
@@ -423,25 +481,33 @@ object FirebaseService {
 
     fun docToYard(doc: DocumentSnapshot): YardEntity? {
         return try {
-            val dto = doc.toObject(
-                FirestoreYard::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            ) ?: return null
-            if (dto.name.isBlank()) return null
-            val id = if (dto.numericId > 0L) dto.numericId else safeNumericIdFromDocId(doc.id)
-            val createdMillis = (dto.createdAt ?: dto.updatedAt)?.toDate()?.time
+            if (!doc.exists()) return null
+            val name = readString(doc, "name")
+            if (name.isBlank()) return null
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
                 ?: System.currentTimeMillis()
-            YardEntity(id = id, name = dto.name, createdAt = createdMillis)
+            YardEntity(id = id, name = name, createdAt = createdMillis)
         } catch (e: Exception) {
             Log.e("FirebaseService", "Error parsing yard doc ${doc.id}", e)
             null
         }
     }
 
+    /**
+     * Generates a stable positive 53-bit-safe numeric ID from a Firestore document ID
+     * so records from multiple devices never collide on local auto-increment IDs (1, 2, 3...).
+     */
     fun safeNumericIdFromDocId(docId: String): Long {
         val asLong = docId.toLongOrNull()
         if (asLong != null && asLong > 0L) return asLong
-        return (docId.hashCode().toLong() and 0x7FFFFFFFL).coerceAtLeast(1L)
+        var hash = 1125899906842597L
+        for (ch in docId) {
+            hash = 31L * hash + ch.code.toLong()
+        }
+        return (hash and 0x001FFFFFFFFFFFFFL).coerceAtLeast(1L)
     }
 
     fun resolveYardIdForUser(fullName: String): Long? {

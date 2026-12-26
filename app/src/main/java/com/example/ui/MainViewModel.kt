@@ -11,6 +11,8 @@ import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
 import com.example.data.local.UserEntity
 import com.example.data.local.YardEntity
+import com.example.data.repository.CloudSyncState
+import com.example.data.repository.CloudSyncStatus
 import com.example.data.repository.RepoResult
 import com.example.data.repository.YardExpenseRepository
 import com.example.util.FormatUtils
@@ -107,8 +109,12 @@ data class YardExpensesUiState(
     val notificationYardFilterId: Long? = null,
     val activeTableCategory: ExpenseCategory = ExpenseCategory.FOOD,
     val categoryTableFilters: CategoryTableFilterState = CategoryTableFilterState(),
+    val cloudSyncState: CloudSyncState = CloudSyncState(),
 ) {
     val isManager: Boolean get() = currentUser?.isManager == true
+    val isCloudConnected: Boolean
+        get() = cloudSyncState.status == CloudSyncStatus.CONNECTED_MANAGER ||
+            cloudSyncState.status == CloudSyncStatus.CONNECTED_SCOPED
 
     val ironTotalIqd: Long
         get() = FormatUtils.parseNonNegativeIqd(homeIronAmountInput)
@@ -431,6 +437,7 @@ data class YardExpensesUiState(
 
 sealed class UiEvent {
     data class ShowMessage(val message: String, val isError: Boolean = false) : UiEvent()
+    data class PlayNotificationAlert(val notification: NotificationEntity) : UiEvent()
 }
 
 private data class LocalTransientState(
@@ -457,6 +464,7 @@ private data class DataBundle(
     val receivedAmounts: List<ReceivedAmountEntity>,
     val notifications: List<NotificationEntity>,
     val unreadCount: Int,
+    val cloudSyncState: CloudSyncState,
 )
 
 class MainViewModel(
@@ -482,8 +490,9 @@ class MainViewModel(
             repository.receivedAmountsFlow,
             repository.notificationsFlow,
             repository.unreadNotificationCountFlow,
-        ) { expenses, received, notifications, unreadCount ->
-            DataBundle(expenses, received, notifications, unreadCount)
+            repository.cloudSyncStateFlow,
+        ) { expenses, received, notifications, unreadCount, cloudSync ->
+            DataBundle(expenses, received, notifications, unreadCount, cloudSync)
         },
         transientState,
     ) { (session, users, yards), dataBundle, local ->
@@ -546,6 +555,7 @@ class MainViewModel(
                     yards.any { it.id == id }
                 },
             ),
+            cloudSyncState = dataBundle.cloudSyncState,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -580,6 +590,23 @@ class MainViewModel(
 
     fun toggleTheme() {
         _darkTheme.value = !_darkTheme.value
+    }
+
+    fun showMessage(message: String, isError: Boolean = false) {
+        _events.tryEmit(UiEvent.ShowMessage(message, isError = isError))
+    }
+
+    fun notifyNewExpenseAlert(notification: NotificationEntity) {
+        _events.tryEmit(UiEvent.PlayNotificationAlert(notification))
+    }
+
+    fun onCloudAuthChanged(successMessage: String? = null) {
+        viewModelScope.launch {
+            repository.refreshCloudSession()
+            if (!successMessage.isNullOrBlank()) {
+                _events.tryEmit(UiEvent.ShowMessage(successMessage))
+            }
+        }
     }
 
     fun navigateTo(screen: AppScreen) {

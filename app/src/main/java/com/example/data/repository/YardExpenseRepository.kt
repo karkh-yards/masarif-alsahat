@@ -32,25 +32,46 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 sealed class RepoResult<out T> {
     data class Success<T>(val value: T) : RepoResult<T>()
     data class Error(val message: String) : RepoResult<Nothing>()
 }
 
+enum class CloudSyncStatus {
+    OFFLINE_LOCAL_ONLY,
+    DISCONNECTED,
+    CONNECTED_MANAGER,
+    CONNECTED_SCOPED,
+    ERROR,
+}
+
+data class CloudSyncState(
+    val status: CloudSyncStatus = CloudSyncStatus.DISCONNECTED,
+    val userEmail: String? = null,
+    val message: String? = null,
+    val isCloudManager: Boolean = false,
+)
+
 class YardExpenseRepository(
     private val database: AppDatabase,
     private val firestore: FirebaseFirestore? = null,
     private val auth: FirebaseAuth? = null,
+    private val requireCloudSync: Boolean = false,
+    private val onNewNotificationAlert: ((NotificationEntity) -> Unit)? = null,
 ) {
     constructor(context: Context) : this(
         database = AppDatabase.getInstance(context.applicationContext),
         firestore = runCatching { FirebaseService.getFirestoreOrNull(context.applicationContext) }.getOrNull(),
         auth = runCatching { FirebaseService.getAuthOrNull(context.applicationContext) }.getOrNull(),
+        requireCloudSync = true,
     )
 
     private val yardDao = database.yardDao()
@@ -79,17 +100,41 @@ class YardExpenseRepository(
     private val _yardsFlow = MutableStateFlow<List<YardEntity>>(emptyList())
     val yardsFlow: Flow<List<YardEntity>> = _yardsFlow.asStateFlow()
 
+    private val _cloudSyncStateFlow = MutableStateFlow(
+        if (firestore == null && !requireCloudSync) {
+            CloudSyncState(status = CloudSyncStatus.OFFLINE_LOCAL_ONLY)
+        } else {
+            CloudSyncState(
+                status = CloudSyncStatus.DISCONNECTED,
+                message = CLOUD_REQUIRED_MESSAGE,
+            )
+        },
+    )
+    val cloudSyncStateFlow: StateFlow<CloudSyncState> = _cloudSyncStateFlow.asStateFlow()
+
     val usersFlow: Flow<List<UserEntity>> = userDao.observeAllUsers()
     val workersFlow: Flow<List<UserEntity>> = userDao.observeWorkers()
     val sessionFlow: Flow<SessionEntity?> = sessionDao.observeSession()
 
     private var activeSessionScopeKey: String? = null
     private var localExpensesCache: List<ExpenseEntity> = emptyList()
-    private var remoteExpensesCache: List<ExpenseEntity> = emptyList()
+    private var remoteExpensesByDocId: Map<String, ExpenseEntity> = emptyMap()
     private var localReceivedCache: List<ReceivedAmountEntity> = emptyList()
-    private var remoteReceivedCache: List<ReceivedAmountEntity> = emptyList()
+    private var remoteReceivedByDocId: Map<String, ReceivedAmountEntity> = emptyMap()
     private var localNotificationsCache: List<NotificationEntity> = emptyList()
-    private var remoteNotificationsCache: List<NotificationEntity> = emptyList()
+    private var remoteNotificationsByDocId: Map<String, NotificationEntity> = emptyMap()
+
+    // Exact Firestore document ID maps so updates/deletes/audits never collide across devices
+    private val expenseDocIdsById = ConcurrentHashMap<Long, String>()
+    private val receivedDocIdsById = ConcurrentHashMap<Long, String>()
+    private val notificationDocIdsById = ConcurrentHashMap<Long, String>()
+    private val yardDocIdsById = ConcurrentHashMap<Long, String>()
+
+    // Tracks already-seen notifications so sound alert fires strictly for NEW incoming notifications
+    private val seenNotificationDocIds: MutableSet<String> =
+        Collections.synchronizedSet(mutableSetOf<String>())
+    @Volatile
+    private var notificationsInitialSnapshotLoaded: Boolean = false
 
     private var expensesRoomJob: Job? = null
     private var receivedRoomJob: Job? = null
@@ -105,131 +150,209 @@ class YardExpenseRepository(
         return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
     }
 
-    private fun publishMergedExpenses(localUser: UserEntity) {
-        val mergedById = LinkedHashMap<Long, ExpenseEntity>()
-        localExpensesCache.forEach { mergedById[it.id] = it }
-        remoteExpensesCache.forEach { mergedById[it.id] = it }
+    private fun isCloudSessionActive(): Boolean {
+        return firestore != null && currentCloudUidOrNull() != null
+    }
+
+    private fun publishExpenses(localUser: UserEntity, cloudOnly: Boolean) {
+        val sourceList = if (cloudOnly) {
+            remoteExpensesByDocId.values.toList()
+        } else {
+            val merged = LinkedHashMap<Long, ExpenseEntity>()
+            localExpensesCache.forEach { merged[it.id] = it }
+            remoteExpensesByDocId.values.forEach { merged[it.id] = it }
+            merged.values.toList()
+        }
         val filtered = if (localUser.isManager) {
-            mergedById.values.toList()
+            // Manager sees ALL expenses across ALL workers and ALL yards (zero ownerUid/yardId filter)
+            sourceList
         } else {
             val yardId = localUser.assignedYardId
-            if (yardId == null) emptyList() else mergedById.values.filter { it.yardId == yardId }
+            if (yardId == null) emptyList() else sourceList.filter { it.yardId == yardId }
         }
         _expensesFlow.value = filtered.sortedByDescending { it.createdAt }
     }
 
-    private fun publishMergedReceived(localUser: UserEntity) {
-        val mergedById = LinkedHashMap<Long, ReceivedAmountEntity>()
-        localReceivedCache.forEach { mergedById[it.id] = it }
-        remoteReceivedCache.forEach { mergedById[it.id] = it }
+    private fun publishReceived(localUser: UserEntity, cloudOnly: Boolean) {
+        val sourceList = if (cloudOnly) {
+            remoteReceivedByDocId.values.toList()
+        } else {
+            val merged = LinkedHashMap<Long, ReceivedAmountEntity>()
+            localReceivedCache.forEach { merged[it.id] = it }
+            remoteReceivedByDocId.values.forEach { merged[it.id] = it }
+            merged.values.toList()
+        }
         val filtered = if (localUser.isManager) {
-            mergedById.values.toList()
+            sourceList
         } else {
             val yardId = localUser.assignedYardId
-            if (yardId == null) emptyList() else mergedById.values.filter { it.yardId == yardId }
+            if (yardId == null) emptyList() else sourceList.filter { it.yardId == yardId }
         }
         _receivedAmountsFlow.value = filtered.sortedByDescending { it.createdAt }
     }
 
-    private fun publishMergedNotifications(localUser: UserEntity) {
+    private fun publishNotifications(localUser: UserEntity, cloudOnly: Boolean) {
         if (!localUser.isManager) {
             _notificationsFlow.value = emptyList()
             _unreadNotificationCountFlow.value = 0
             return
         }
-        val mergedById = LinkedHashMap<Long, NotificationEntity>()
-        localNotificationsCache.forEach { mergedById[it.id] = it }
-        remoteNotificationsCache.forEach { mergedById[it.id] = it }
-        val sorted = mergedById.values.sortedByDescending { it.createdAt }
+        val sourceList = if (cloudOnly) {
+            remoteNotificationsByDocId.values.toList()
+        } else {
+            val merged = LinkedHashMap<Long, NotificationEntity>()
+            localNotificationsCache.forEach { merged[it.id] = it }
+            remoteNotificationsByDocId.values.forEach { merged[it.id] = it }
+            merged.values.toList()
+        }
+        val sorted = sourceList.sortedByDescending { it.createdAt }
         _notificationsFlow.value = sorted
         _unreadNotificationCountFlow.value = sorted.count { !it.isRead }
     }
 
     /**
-     * Attaches strictly scoped Room + Firestore listeners for the authenticated app account.
-     * - Manager sees all yards and all legacy/unassigned expenses so they can assign them to yards.
-     * - Yard account strictly sees ONLY records belonging to its assignedYardId at BOTH DAO and Firestore query levels.
+     * Attaches real-time Firestore listeners (single source of truth when cloud sync is required).
+     * - Manager (غسان / عبدالله) with verified manager cloud session reads ALL yards, ALL expenses,
+     *   ALL received amounts, and ALL notifications with zero ownerUid or yardId filtering.
+     * - Yard account strictly sees ONLY its assignedYardId records.
+     * - When requireCloudSync == true and Firebase Auth is disconnected, Room expenses are NEVER
+     *   served as fake cloud data; cloudSyncStateFlow surfaces DISCONNECTED honestly.
      */
     fun activateSessionForUser(localUser: UserEntity, firebaseUser: FirebaseUser?) {
-        val scopeKey = "${firebaseUser?.uid ?: "local"}:${localUser.id}:${localUser.role}:${localUser.assignedYardId}"
-        if (activeSessionScopeKey == scopeKey && expensesRoomJob != null) return
+        val fs = firestore
+        val uid = firebaseUser?.uid?.takeIf { it.isNotBlank() }
+        val scopeKey = "${uid ?: "no_cloud"}:${localUser.id}:${localUser.role}:${localUser.assignedYardId}:$requireCloudSync"
+        if (activeSessionScopeKey == scopeKey && (expensesListener != null || expensesRoomJob != null)) return
         stopListening(clearData = false)
         activeSessionScopeKey = scopeKey
 
         localExpensesCache = emptyList()
-        remoteExpensesCache = emptyList()
+        remoteExpensesByDocId = emptyMap()
         localReceivedCache = emptyList()
-        remoteReceivedCache = emptyList()
+        remoteReceivedByDocId = emptyMap()
         localNotificationsCache = emptyList()
-        remoteNotificationsCache = emptyList()
+        remoteNotificationsByDocId = emptyMap()
+        expenseDocIdsById.clear()
+        receivedDocIdsById.clear()
+        notificationDocIdsById.clear()
+        yardDocIdsById.clear()
+        seenNotificationDocIds.clear()
+        notificationsInitialSnapshotLoaded = false
 
-        // Room DB-level scoped observation
+        // Always keep yards observable from Room only until Firestore yards catalog loads
         yardsRoomJob = repoScope.launch {
             yardDao.observeAllYards().collect { localYards ->
-                if (localYards.isNotEmpty()) {
+                if (localYards.isNotEmpty() && _yardsFlow.value.isEmpty()) {
                     _yardsFlow.value = localYards
                 }
             }
         }
 
-        if (localUser.isManager) {
-            expensesRoomJob = repoScope.launch {
-                expenseDao.observeAllExpenses().collect { list ->
-                    localExpensesCache = list
-                    publishMergedExpenses(localUser)
-                }
-            }
-            receivedRoomJob = repoScope.launch {
-                receivedAmountDao.observeAllReceivedAmounts().collect { list ->
-                    localReceivedCache = list
-                    publishMergedReceived(localUser)
-                }
-            }
-            notificationsRoomJob = repoScope.launch {
-                notificationDao.observeAllNotifications().collect { list ->
-                    localNotificationsCache = list
-                    publishMergedNotifications(localUser)
-                }
-            }
-        } else {
-            val yardId = localUser.assignedYardId
-            if (yardId != null) {
+        // Strict cloud mode: NEVER fall back to Room SQLite for expenses when cloud auth is disconnected
+        if (requireCloudSync && (fs == null || firebaseUser == null || uid == null)) {
+            _expensesFlow.value = emptyList()
+            _receivedAmountsFlow.value = emptyList()
+            _notificationsFlow.value = emptyList()
+            _unreadNotificationCountFlow.value = 0
+            _cloudSyncStateFlow.value = CloudSyncState(
+                status = CloudSyncStatus.DISCONNECTED,
+                userEmail = firebaseUser?.email,
+                message = if (fs == null) {
+                    "تعذر الاتصال بقاعدة البيانات السحابية Firebase."
+                } else {
+                    CLOUD_REQUIRED_MESSAGE
+                },
+                isCloudManager = false,
+            )
+            return
+        }
+
+        // Explicit offline unit test mode (firestore == null && !requireCloudSync)
+        if (fs == null || firebaseUser == null || uid == null) {
+            _cloudSyncStateFlow.value = CloudSyncState(
+                status = CloudSyncStatus.OFFLINE_LOCAL_ONLY,
+                message = null,
+                isCloudManager = false,
+            )
+            if (localUser.isManager) {
                 expensesRoomJob = repoScope.launch {
-                    expenseDao.observeExpensesForYard(yardId).collect { list ->
+                    expenseDao.observeAllExpenses().collect { list ->
                         localExpensesCache = list
-                        publishMergedExpenses(localUser)
+                        publishExpenses(localUser, cloudOnly = false)
                     }
                 }
                 receivedRoomJob = repoScope.launch {
-                    receivedAmountDao.observeReceivedAmountsForYard(yardId).collect { list ->
+                    receivedAmountDao.observeAllReceivedAmounts().collect { list ->
                         localReceivedCache = list
-                        publishMergedReceived(localUser)
+                        publishReceived(localUser, cloudOnly = false)
+                    }
+                }
+                notificationsRoomJob = repoScope.launch {
+                    notificationDao.observeAllNotifications().collect { list ->
+                        localNotificationsCache = list
+                        publishNotifications(localUser, cloudOnly = false)
                     }
                 }
             } else {
-                _expensesFlow.value = emptyList()
-                _receivedAmountsFlow.value = emptyList()
+                val yardId = localUser.assignedYardId
+                if (yardId != null) {
+                    expensesRoomJob = repoScope.launch {
+                        expenseDao.observeExpensesForYard(yardId).collect { list ->
+                            localExpensesCache = list
+                            publishExpenses(localUser, cloudOnly = false)
+                        }
+                    }
+                    receivedRoomJob = repoScope.launch {
+                        receivedAmountDao.observeReceivedAmountsForYard(yardId).collect { list ->
+                            localReceivedCache = list
+                            publishReceived(localUser, cloudOnly = false)
+                        }
+                    }
+                } else {
+                    _expensesFlow.value = emptyList()
+                    _receivedAmountsFlow.value = emptyList()
+                }
+                _notificationsFlow.value = emptyList()
+                _unreadNotificationCountFlow.value = 0
             }
-            _notificationsFlow.value = emptyList()
-            _unreadNotificationCountFlow.value = 0
+            return
         }
 
-        val fs = firestore ?: return
-        if (firebaseUser == null) return
-        val uid = firebaseUser.uid
-        if (uid.isBlank()) return
+        // Cloud Firestore real-time source of truth (zero Room shadowing for expenses/received/notifications)
         val isCloudManager = FirebaseService.isBootstrappedManager(firebaseUser)
+        _cloudSyncStateFlow.value = when {
+            isCloudManager -> CloudSyncState(
+                status = CloudSyncStatus.CONNECTED_MANAGER,
+                userEmail = firebaseUser.email,
+                message = "متصل بالمزامنة السحابية المباشرة",
+                isCloudManager = true,
+            )
+            localUser.isManager -> CloudSyncState(
+                status = CloudSyncStatus.ERROR,
+                userEmail = firebaseUser.email,
+                message = "الحساب السحابي (${firebaseUser.email ?: "غير معروف"}) ليس حساب المدير العام (${FirebaseService.BOOTSTRAPPED_MANAGER_EMAIL})، لذا تمنع قواعد الأمان عرض مصاريف الموظفين الآخرين.",
+                isCloudManager = false,
+            )
+            else -> CloudSyncState(
+                status = CloudSyncStatus.CONNECTED_SCOPED,
+                userEmail = firebaseUser.email,
+                message = "متصل بالسحابة • مصاريفك محفوظة وتصل للمدير فوراً",
+                isCloudManager = false,
+            )
+        }
 
-        // Firestore query-level scoped listeners aligned with firestore.rules
+        // Expenses real-time listener
         val expensesQuery = when {
-            localUser.isManager && isCloudManager -> fs.collection("expenses")
-            localUser.isManager -> fs.collection("expenses").whereEqualTo("ownerUid", uid)
+            localUser.isManager && isCloudManager ->
+                // Unfiltered: Manager reads ALL expenses from ALL workers & ALL yards
+                fs.collection("expenses")
+            localUser.isManager ->
+                fs.collection("expenses").whereEqualTo("ownerUid", uid)
             localUser.assignedYardId != null && isCloudManager ->
                 fs.collection("expenses").whereEqualTo("yardId", localUser.assignedYardId)
             localUser.assignedYardId != null ->
-                fs.collection("expenses")
-                    .whereEqualTo("ownerUid", uid)
-                    .whereEqualTo("yardId", localUser.assignedYardId)
+                // Worker reads own docs (client strictly filters to assignedYardId; avoids composite index issues)
+                fs.collection("expenses").whereEqualTo("ownerUid", uid)
             else -> null
         }
 
@@ -237,25 +360,33 @@ class YardExpenseRepository(
             if (error != null) {
                 if (auth?.currentUser?.uid == uid) {
                     FirebaseService.handleFirestoreError(error, OperationType.LIST, "expenses")
+                    _cloudSyncStateFlow.value = _cloudSyncStateFlow.value.copy(
+                        status = CloudSyncStatus.ERROR,
+                        message = "تعذر قراءة المصاريف من السحابة: ${error.localizedMessage ?: "تحقق من الصلاحيات"}",
+                    )
                 }
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                remoteExpensesCache = snapshot.documents
-                    .mapNotNull { FirebaseService.docToExpense(it) }
-                publishMergedExpenses(localUser)
+                val map = LinkedHashMap<String, ExpenseEntity>()
+                for (doc in snapshot.documents) {
+                    val parsed = FirebaseService.docToExpense(doc) ?: continue
+                    map[doc.id] = parsed
+                    expenseDocIdsById[parsed.id] = doc.id
+                }
+                remoteExpensesByDocId = map
+                publishExpenses(localUser, cloudOnly = true)
             }
         }
 
+        // Received amounts real-time listener
         val receivedQuery = when {
             localUser.isManager && isCloudManager -> fs.collection("received_amounts")
             localUser.isManager -> fs.collection("received_amounts").whereEqualTo("ownerUid", uid)
             localUser.assignedYardId != null && isCloudManager ->
                 fs.collection("received_amounts").whereEqualTo("yardId", localUser.assignedYardId)
             localUser.assignedYardId != null ->
-                fs.collection("received_amounts")
-                    .whereEqualTo("ownerUid", uid)
-                    .whereEqualTo("yardId", localUser.assignedYardId)
+                fs.collection("received_amounts").whereEqualTo("ownerUid", uid)
             else -> null
         }
 
@@ -267,12 +398,18 @@ class YardExpenseRepository(
                 return@addSnapshotListener
             }
             if (snapshot != null) {
-                remoteReceivedCache = snapshot.documents
-                    .mapNotNull { FirebaseService.docToReceivedAmount(it) }
-                publishMergedReceived(localUser)
+                val map = LinkedHashMap<String, ReceivedAmountEntity>()
+                for (doc in snapshot.documents) {
+                    val parsed = FirebaseService.docToReceivedAmount(doc) ?: continue
+                    map[doc.id] = parsed
+                    receivedDocIdsById[parsed.id] = doc.id
+                }
+                remoteReceivedByDocId = map
+                publishReceived(localUser, cloudOnly = true)
             }
         }
 
+        // Notifications real-time listener (Manager gets bell count + chime for NEW unread expenses)
         if (localUser.isManager) {
             val notificationsQuery = if (isCloudManager) {
                 fs.collection("notifications")
@@ -287,19 +424,34 @@ class YardExpenseRepository(
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
-                    remoteNotificationsCache = snapshot.documents
-                        .mapNotNull { FirebaseService.docToNotification(it) }
-                    publishMergedNotifications(localUser)
+                    val map = LinkedHashMap<String, NotificationEntity>()
+                    val newlyArrivedUnread = mutableListOf<NotificationEntity>()
+                    for (doc in snapshot.documents) {
+                        val parsed = FirebaseService.docToNotification(doc) ?: continue
+                        map[doc.id] = parsed
+                        notificationDocIdsById[parsed.id] = doc.id
+                        if (!notificationsInitialSnapshotLoaded) {
+                            seenNotificationDocIds.add(doc.id)
+                        } else if (seenNotificationDocIds.add(doc.id) && !parsed.isRead) {
+                            newlyArrivedUnread.add(parsed)
+                        }
+                    }
+                    notificationsInitialSnapshotLoaded = true
+                    remoteNotificationsByDocId = map
+                    publishNotifications(localUser, cloudOnly = true)
+                    // Play alert sound & trigger live toast for the newest incoming unread notification
+                    newlyArrivedUnread.maxByOrNull { it.createdAt }?.let { newest ->
+                        onNewNotificationAlert?.invoke(newest)
+                    }
                 }
             }
+        } else {
+            _notificationsFlow.value = emptyList()
+            _unreadNotificationCountFlow.value = 0
         }
 
-        val yardsQuery = if (isCloudManager) {
-            fs.collection("yards")
-        } else {
-            fs.collection("yards").whereEqualTo("ownerUid", uid)
-        }
-        yardsListener = yardsQuery.addSnapshotListener { snapshot, error ->
+        // Shared Yards catalog listener (readable by ALL signed-in users so yardId matches identically)
+        yardsListener = fs.collection("yards").addSnapshotListener { snapshot, error ->
             if (error != null) {
                 if (auth?.currentUser?.uid == uid) {
                     FirebaseService.handleFirestoreError(error, OperationType.LIST, "yards")
@@ -307,11 +459,15 @@ class YardExpenseRepository(
                 return@addSnapshotListener
             }
             if (snapshot != null && !snapshot.isEmpty) {
-                val parsed = snapshot.documents
-                    .mapNotNull { FirebaseService.docToYard(it) }
-                    .sortedBy { it.id }
-                if (parsed.isNotEmpty()) {
-                    _yardsFlow.value = parsed
+                val parsed = mutableListOf<YardEntity>()
+                for (doc in snapshot.documents) {
+                    val yard = FirebaseService.docToYard(doc) ?: continue
+                    parsed.add(yard)
+                    yardDocIdsById[yard.id] = doc.id
+                }
+                val sorted = parsed.sortedBy { it.id }
+                if (sorted.isNotEmpty()) {
+                    _yardsFlow.value = sorted
                 }
             }
         }
@@ -336,14 +492,20 @@ class YardExpenseRepository(
         yardsListener?.remove()
         yardsListener = null
         activeSessionScopeKey = null
+        notificationsInitialSnapshotLoaded = false
+        seenNotificationDocIds.clear()
 
         if (clearData) {
             localExpensesCache = emptyList()
-            remoteExpensesCache = emptyList()
+            remoteExpensesByDocId = emptyMap()
             localReceivedCache = emptyList()
-            remoteReceivedCache = emptyList()
+            remoteReceivedByDocId = emptyMap()
             localNotificationsCache = emptyList()
-            remoteNotificationsCache = emptyList()
+            remoteNotificationsByDocId = emptyMap()
+            expenseDocIdsById.clear()
+            receivedDocIdsById.clear()
+            notificationDocIdsById.clear()
+            yardDocIdsById.clear()
             _expensesFlow.value = emptyList()
             _receivedAmountsFlow.value = emptyList()
             _notificationsFlow.value = emptyList()
@@ -596,20 +758,81 @@ class YardExpenseRepository(
             activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
 
-        val yard = yardDao.getYardById(targetYardId)
-            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
+        val yard = _yardsFlow.value.firstOrNull { it.id == targetYardId }
+            ?: yardDao.getYardById(targetYardId)
             ?: return RepoResult.Error("الساحة المحددة غير موجودة")
 
         val note = noteRaw.trim().take(500)
-        val now = System.currentTimeMillis()
-        val actorDisplay = activeActor.displayNameWithRole
+        val normalizedYardName = yard.name.trim().take(100)
+        val actorDisplay = activeActor.displayNameWithRole.take(100)
+        val numericYardId: Long = yard.id
+        val numericUserId: Long = activeActor.id
 
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        // Strict Cloud Firestore path (no local Room shadowing when cloud sync is active)
+        if (fs != null && uid != null) {
+            val expenseDocRef = fs.collection("expenses").document()
+            val expenseNumericId = FirebaseService.safeNumericIdFromDocId(expenseDocRef.id)
+            val notifDocRef = fs.collection("notifications").document()
+            val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocRef.id)
+
+            return try {
+                val expenseMap = mapOf<String, Any>(
+                    "ownerUid" to uid,
+                    "numericId" to expenseNumericId,
+                    "yardId" to numericYardId,
+                    "userId" to numericUserId,
+                    "yardNameSnapshot" to normalizedYardName,
+                    "userNameSnapshot" to actorDisplay,
+                    "category" to category.name,
+                    "amountIqd" to amountIqd,
+                    "note" to note,
+                    "audited" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                expenseDocRef.set(expenseMap).await()
+                expenseDocIdsById[expenseNumericId] = expenseDocRef.id
+
+                val notifMap = mapOf<String, Any>(
+                    "ownerUid" to uid,
+                    "numericId" to notifNumericId,
+                    "yardId" to numericYardId,
+                    "yardName" to normalizedYardName,
+                    "userName" to actorDisplay,
+                    "category" to category.name,
+                    "amountIqd" to amountIqd,
+                    "note" to note,
+                    "read" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                notifDocRef.set(notifMap).await()
+                notificationDocIdsById[notifNumericId] = notifDocRef.id
+                RepoResult.Success(expenseNumericId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "expenses/${expenseDocRef.id}")
+                RepoResult.Error("تعذر حفظ المصروف في السحابة: ${e.localizedMessage ?: "تحقق من الاتصال والصلاحيات"}")
+            }
+        }
+
+        // Offline unit test mode (firestore == null && !requireCloudSync)
+        val now = System.currentTimeMillis()
+        var createdNotification: NotificationEntity? = null
         val expenseId = database.withTransaction {
             val id = expenseDao.insertExpense(
                 ExpenseEntity(
-                    yardId = yard.id,
-                    userId = activeActor.id,
-                    yardNameSnapshot = yard.name,
+                    yardId = numericYardId,
+                    userId = numericUserId,
+                    yardNameSnapshot = normalizedYardName,
                     userNameSnapshot = actorDisplay,
                     category = category.name,
                     amountIqd = amountIqd,
@@ -621,66 +844,22 @@ class YardExpenseRepository(
                     updatedAt = now,
                 ),
             )
-            notificationDao.insertNotification(
-                NotificationEntity(
-                    yardId = yard.id,
-                    yardName = yard.name,
-                    userName = actorDisplay,
-                    category = category.name,
-                    amountIqd = amountIqd,
-                    note = note,
-                    isRead = false,
-                    createdAt = now,
-                ),
+            val notifEntity = NotificationEntity(
+                yardId = numericYardId,
+                yardName = normalizedYardName,
+                userName = actorDisplay,
+                category = category.name,
+                amountIqd = amountIqd,
+                note = note,
+                isRead = false,
+                createdAt = now,
             )
+            val notifId = notificationDao.insertNotification(notifEntity)
+            createdNotification = notifEntity.copy(id = notifId)
             id
         }
-
-        val fs = firestore
-        val uid = currentCloudUidOrNull()
-        if (fs == null || uid == null) {
-            return RepoResult.Success(expenseId)
-        }
-
-        val docPath = "expenses/$expenseId"
-        return try {
-            val expenseMap = mapOf<String, Any>(
-                "ownerUid" to uid,
-                "numericId" to expenseId,
-                "yardId" to yard.id,
-                "userId" to activeActor.id,
-                "yardNameSnapshot" to yard.name.take(100),
-                "userNameSnapshot" to actorDisplay.take(100),
-                "category" to category.name,
-                "amountIqd" to amountIqd,
-                "note" to note,
-                "audited" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            fs.collection("expenses").document(expenseId.toString()).set(expenseMap).await()
-
-            val notifMap = mapOf<String, Any>(
-                "ownerUid" to uid,
-                "numericId" to expenseId,
-                "yardId" to yard.id,
-                "yardName" to yard.name.take(100),
-                "userName" to actorDisplay.take(100),
-                "category" to category.name,
-                "amountIqd" to amountIqd,
-                "note" to note,
-                "read" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            fs.collection("notifications").document(expenseId.toString()).set(notifMap).await()
-            RepoResult.Success(expenseId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.CREATE, docPath)
-            RepoResult.Success(expenseId)
-        }
+        createdNotification?.let { onNewNotificationAlert?.invoke(it) }
+        return RepoResult.Success(expenseId)
     }
 
     suspend fun updateExpense(
@@ -698,37 +877,79 @@ class YardExpenseRepository(
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
         }
 
-        // Database-level scoping for yard accounts
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        val cloudMode = fs != null && uid != null
         val existing = if (activeActor.isManager) {
-            expenseDao.getExpenseById(expenseId)
-                ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
+            if (cloudMode) {
+                _expensesFlow.value.firstOrNull { it.id == expenseId }
+                    ?: remoteExpensesByDocId.values.firstOrNull { it.id == expenseId }
+            } else {
+                expenseDao.getExpenseById(expenseId)
+                    ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
+            }
         } else {
             val yardId = activeActor.assignedYardId
                 ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
-            expenseDao.getExpenseByIdAndYard(expenseId, yardId)
+            if (cloudMode) {
+                _expensesFlow.value.firstOrNull { it.id == expenseId && it.yardId == yardId }
+            } else {
+                expenseDao.getExpenseByIdAndYard(expenseId, yardId)
+            }
         } ?: return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
 
         val cleanNote = newNoteRaw.trim().take(500)
-        val now = System.currentTimeMillis()
-
         val reassignedYard = if (activeActor.isManager && newYardId != null && newYardId != existing.yardId) {
-            yardDao.getYardById(newYardId)
-                ?: _yardsFlow.value.firstOrNull { it.id == newYardId }
+            _yardsFlow.value.firstOrNull { it.id == newYardId }
+                ?: yardDao.getYardById(newYardId)
                 ?: return RepoResult.Error("الساحة المختارة غير موجودة")
         } else {
             null
         }
 
+        if (cloudMode && fs != null) {
+            val docId = expenseDocIdsById[expenseId] ?: expenseId.toString()
+            return try {
+                val updates = buildMap<String, Any> {
+                    put("category", newCategory.name)
+                    put("amountIqd", newAmountIqd)
+                    put("note", cleanNote)
+                    if (reassignedYard != null) {
+                        put("yardId", reassignedYard.id)
+                        put("yardNameSnapshot", reassignedYard.name.trim().take(100))
+                    }
+                    if (existing.isAudited) {
+                        put("audited", false)
+                        put("auditedByName", FieldValue.delete())
+                        put("auditedAt", FieldValue.delete())
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                fs.collection("expenses").document(docId).update(updates).await()
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$docId")
+                RepoResult.Error("تعذر تعديل المصروف في السحابة: ${e.localizedMessage ?: "تحقق من الصلاحيات"}")
+            }
+        }
+
+        // Offline unit test mode
+        val now = System.currentTimeMillis()
         val updatedRows = database.withTransaction {
             val count = if (activeActor.isManager) {
                 expenseDao.updateExpense(
                     existing.copy(
                         yardId = reassignedYard?.id ?: existing.yardId,
-                        yardNameSnapshot = reassignedYard?.name ?: existing.yardNameSnapshot,
+                        yardNameSnapshot = reassignedYard?.name?.trim() ?: existing.yardNameSnapshot,
                         category = newCategory.name,
                         amountIqd = newAmountIqd,
                         note = cleanNote,
-                        // Editing any audited expense automatically clears its audit badge until re-audited
                         isAudited = false,
                         auditedByName = null,
                         auditedAt = null,
@@ -770,40 +991,9 @@ class YardExpenseRepository(
             }
             count
         }
-
-        if (updatedRows == 0) {
-            return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
-        }
-
-        val fs = firestore
-        val uid = currentCloudUidOrNull()
-        if (fs == null || uid == null) {
-            return RepoResult.Success(Unit)
-        }
-
-        val docPath = "expenses/$expenseId"
-        return try {
-            val updates = buildMap<String, Any> {
-                put("category", newCategory.name)
-                put("amountIqd", newAmountIqd)
-                put("note", cleanNote)
-                if (reassignedYard != null) {
-                    put("yardId", reassignedYard.id)
-                    put("yardNameSnapshot", reassignedYard.name.take(100))
-                }
-                if (existing.isAudited) {
-                    put("audited", false)
-                    put("auditedByName", FieldValue.delete())
-                    put("auditedAt", FieldValue.delete())
-                }
-                put("updatedAt", FieldValue.serverTimestamp())
-            }
-            fs.collection("expenses").document(expenseId.toString()).update(updates).await()
-            RepoResult.Success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
+        return if (updatedRows == 0) {
+            RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
+        } else {
             RepoResult.Success(Unit)
         }
     }
@@ -818,48 +1008,75 @@ class YardExpenseRepository(
         if (!activeActor.isManager) {
             return RepoResult.Error("نقل المصاريف بين الساحات متاح للمدير فقط")
         }
-        val yard = yardDao.getYardById(targetYardId)
-            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
+        val yard = _yardsFlow.value.firstOrNull { it.id == targetYardId }
+            ?: yardDao.getYardById(targetYardId)
             ?: return RepoResult.Error("الساحة المختارة غير موجودة")
-        val now = System.currentTimeMillis()
-        val existing = expenseDao.getExpenseById(expenseId)
-        val updated = expenseDao.assignExpenseToYard(expenseId, yard.id, yard.name, now)
-        if (updated == 0) {
-            return RepoResult.Error("المصروف غير موجود")
-        }
+
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (fs == null || uid == null) {
-            return RepoResult.Success(Unit)
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
         }
-        return try {
-            val updates = buildMap<String, Any> {
-                put("yardId", yard.id)
-                put("yardNameSnapshot", yard.name.take(100))
-                if (existing?.isAudited == true) {
-                    put("audited", false)
-                    put("auditedByName", FieldValue.delete())
-                    put("auditedAt", FieldValue.delete())
+
+        if (fs != null && uid != null) {
+            val existing = _expensesFlow.value.firstOrNull { it.id == expenseId }
+                ?: return RepoResult.Error("المصروف غير موجود")
+            val docId = expenseDocIdsById[expenseId] ?: expenseId.toString()
+            return try {
+                val updates = buildMap<String, Any> {
+                    put("yardId", yard.id)
+                    put("yardNameSnapshot", yard.name.trim().take(100))
+                    if (existing.isAudited) {
+                        put("audited", false)
+                        put("auditedByName", FieldValue.delete())
+                        put("auditedAt", FieldValue.delete())
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
                 }
-                put("updatedAt", FieldValue.serverTimestamp())
+                fs.collection("expenses").document(docId).update(updates).await()
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$docId")
+                RepoResult.Error("تعذر نقل المصروف في السحابة")
             }
-            fs.collection("expenses").document(expenseId.toString()).update(updates).await()
-            RepoResult.Success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$expenseId")
-            RepoResult.Success(Unit)
         }
+
+        val now = System.currentTimeMillis()
+        val updated = expenseDao.assignExpenseToYard(expenseId, yard.id, yard.name.trim(), now)
+        return if (updated == 0) RepoResult.Error("المصروف غير موجود") else RepoResult.Success(Unit)
     }
 
     suspend fun deleteExpense(actor: UserEntity, expense: ExpenseEntity): RepoResult<Unit> {
         val activeActor = requireActiveActor(actor)
             ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
 
-        val docPath = "expenses/${expense.id}"
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (!activeActor.isManager && expense.yardId != activeActor.assignedYardId) {
+            return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
+        }
+
+        if (fs != null && uid != null) {
+            val docId = expenseDocIdsById[expense.id] ?: expense.id.toString()
+            return try {
+                fs.collection("expenses").document(docId).delete().await()
+                expenseDocIdsById.remove(expense.id)
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.DELETE, "expenses/$docId")
+                RepoResult.Error("تعذر حذف المصروف من السحابة")
+            }
+        }
+
         return try {
-            // Database-level ownership enforcement: yard accounts can ONLY delete their own yard's expense
             if (activeActor.isManager) {
                 expenseDao.deleteExpense(expense)
             } else {
@@ -870,16 +1087,11 @@ class YardExpenseRepository(
                     return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
                 }
             }
-            val fs = firestore
-            if (fs != null && currentCloudUidOrNull() != null) {
-                fs.collection("expenses").document(expense.id.toString()).delete().await()
-            }
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.DELETE, docPath)
-            RepoResult.Success(Unit)
+            RepoResult.Error("تعذر حذف المصروف")
         }
     }
 
@@ -893,41 +1105,46 @@ class YardExpenseRepository(
         if (!activeActor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
-        val now = System.currentTimeMillis()
         val auditorName = if (audited) activeActor.displayNameWithRole.take(100) else null
+
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (fs != null && uid != null) {
+            val docId = expenseDocIdsById[expenseId] ?: expenseId.toString()
+            return try {
+                val updates = buildMap<String, Any> {
+                    put("audited", audited)
+                    if (audited && auditorName != null) {
+                        put("auditedByName", auditorName)
+                        put("auditedAt", FieldValue.serverTimestamp())
+                    } else {
+                        put("auditedByName", FieldValue.delete())
+                        put("auditedAt", FieldValue.delete())
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                fs.collection("expenses").document(docId).update(updates).await()
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$docId")
+                RepoResult.Error("تعذر تحديث حالة التدقيق في السحابة")
+            }
+        }
+
+        val now = System.currentTimeMillis()
         expenseDao.setAuditStatus(
             id = expenseId,
             audited = audited,
             auditorName = auditorName,
             auditedAt = if (audited) now else null,
         )
-
-        val fs = firestore
-        if (fs == null || currentCloudUidOrNull() == null) {
-            return RepoResult.Success(Unit)
-        }
-
-        val docPath = "expenses/$expenseId"
-        return try {
-            val updates = buildMap<String, Any> {
-                put("audited", audited)
-                if (audited && auditorName != null) {
-                    put("auditedByName", auditorName)
-                    put("auditedAt", FieldValue.serverTimestamp())
-                } else {
-                    put("auditedByName", FieldValue.delete())
-                    put("auditedAt", FieldValue.delete())
-                }
-                put("updatedAt", FieldValue.serverTimestamp())
-            }
-            fs.collection("expenses").document(expenseId.toString()).update(updates).await()
-            RepoResult.Success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
-            RepoResult.Success(Unit)
-        }
+        return RepoResult.Success(Unit)
     }
 
     suspend fun recordReceivedAmount(
@@ -948,19 +1165,81 @@ class YardExpenseRepository(
         } else {
             activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
         }
-        val yard = yardDao.getYardById(targetYardId)
-            ?: _yardsFlow.value.firstOrNull { it.id == targetYardId }
+        val yard = _yardsFlow.value.firstOrNull { it.id == targetYardId }
+            ?: yardDao.getYardById(targetYardId)
             ?: return RepoResult.Error("الساحة المحددة غير موجودة")
 
         val note = noteRaw.trim().take(500)
+        val normalizedYardName = yard.name.trim().take(100)
+        val actorDisplay = activeActor.displayNameWithRole.take(100)
+        val numericYardId: Long = yard.id
+
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (fs != null && uid != null) {
+            val docRef = fs.collection("received_amounts").document()
+            val recNumericId = FirebaseService.safeNumericIdFromDocId(docRef.id)
+            return try {
+                val map = mapOf<String, Any>(
+                    "ownerUid" to uid,
+                    "numericId" to recNumericId,
+                    "yardId" to numericYardId,
+                    "userId" to activeActor.id,
+                    "yardNameSnapshot" to normalizedYardName,
+                    "userNameSnapshot" to actorDisplay,
+                    "source" to source.name,
+                    "amountIqd" to amountIqd,
+                    "note" to note,
+                    "audited" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp(),
+                )
+                docRef.set(map).await()
+                receivedDocIdsById[recNumericId] = docRef.id
+
+                if (!activeActor.isManager) {
+                    val notifDocRef = fs.collection("notifications").document()
+                    val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocRef.id)
+                    val summaryNote = buildString {
+                        append("مبلغ مستلم من ${source.arabicLabel}")
+                        if (note.isNotBlank()) append(" • $note")
+                    }.take(500)
+                    val notifMap = mapOf<String, Any>(
+                        "ownerUid" to uid,
+                        "numericId" to notifNumericId,
+                        "yardId" to numericYardId,
+                        "yardName" to normalizedYardName,
+                        "userName" to actorDisplay,
+                        "category" to ExpenseCategory.FOOD.name,
+                        "amountIqd" to amountIqd,
+                        "note" to summaryNote,
+                        "read" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    )
+                    notifDocRef.set(notifMap).await()
+                    notificationDocIdsById[notifNumericId] = notifDocRef.id
+                }
+                RepoResult.Success(recNumericId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "received_amounts/${docRef.id}")
+                RepoResult.Error("تعذر حفظ المبلغ المستلم في السحابة")
+            }
+        }
+
         val now = System.currentTimeMillis()
-        val actorDisplay = activeActor.displayNameWithRole
         val insertedId = database.withTransaction {
             val id = receivedAmountDao.insertReceivedAmount(
                 ReceivedAmountEntity(
-                    yardId = yard.id,
+                    yardId = numericYardId,
                     userId = activeActor.id,
-                    yardNameSnapshot = yard.name,
+                    yardNameSnapshot = normalizedYardName,
                     userNameSnapshot = actorDisplay,
                     source = source.name,
                     amountIqd = amountIqd,
@@ -978,8 +1257,8 @@ class YardExpenseRepository(
                 }.take(500)
                 notificationDao.insertNotification(
                     NotificationEntity(
-                        yardId = yard.id,
-                        yardName = yard.name,
+                        yardId = numericYardId,
+                        yardName = normalizedYardName,
                         userName = actorDisplay,
                         category = ExpenseCategory.FOOD.name,
                         amountIqd = amountIqd,
@@ -991,37 +1270,7 @@ class YardExpenseRepository(
             }
             id
         }
-
-        val fs = firestore
-        val uid = currentCloudUidOrNull()
-        if (fs == null || uid == null) {
-            return RepoResult.Success(insertedId)
-        }
-
-        val docPath = "received_amounts/$insertedId"
-        return try {
-            val map = mapOf<String, Any>(
-                "ownerUid" to uid,
-                "numericId" to insertedId,
-                "yardId" to yard.id,
-                "userId" to activeActor.id,
-                "yardNameSnapshot" to yard.name.take(100),
-                "userNameSnapshot" to actorDisplay.take(100),
-                "source" to source.name,
-                "amountIqd" to amountIqd,
-                "note" to note,
-                "audited" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            fs.collection("received_amounts").document(insertedId.toString()).set(map).await()
-            RepoResult.Success(insertedId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.CREATE, docPath)
-            RepoResult.Success(insertedId)
-        }
+        return RepoResult.Success(insertedId)
     }
 
     suspend fun setReceivedAmountAudit(
@@ -1034,41 +1283,46 @@ class YardExpenseRepository(
         if (!activeActor.isManager) {
             return RepoResult.Error("التدقيق متاح للمدير فقط")
         }
-        val now = System.currentTimeMillis()
         val auditorName = if (audited) activeActor.displayNameWithRole.take(100) else null
+
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (fs != null && uid != null) {
+            val docId = receivedDocIdsById[receivedId] ?: receivedId.toString()
+            return try {
+                val updates = buildMap<String, Any> {
+                    put("audited", audited)
+                    if (audited && auditorName != null) {
+                        put("auditedByName", auditorName)
+                        put("auditedAt", FieldValue.serverTimestamp())
+                    } else {
+                        put("auditedByName", FieldValue.delete())
+                        put("auditedAt", FieldValue.delete())
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                fs.collection("received_amounts").document(docId).update(updates).await()
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "received_amounts/$docId")
+                RepoResult.Error("تعذر تحديث حالة تدقيق المبلغ في السحابة")
+            }
+        }
+
+        val now = System.currentTimeMillis()
         receivedAmountDao.setReceivedAuditStatus(
             id = receivedId,
             audited = audited,
             auditorName = auditorName,
             auditedAt = if (audited) now else null,
         )
-
-        val fs = firestore
-        if (fs == null || currentCloudUidOrNull() == null) {
-            return RepoResult.Success(Unit)
-        }
-
-        val docPath = "received_amounts/$receivedId"
-        return try {
-            val updates = buildMap<String, Any> {
-                put("audited", audited)
-                if (audited && auditorName != null) {
-                    put("auditedByName", auditorName)
-                    put("auditedAt", FieldValue.serverTimestamp())
-                } else {
-                    put("auditedByName", FieldValue.delete())
-                    put("auditedAt", FieldValue.delete())
-                }
-                put("updatedAt", FieldValue.serverTimestamp())
-            }
-            fs.collection("received_amounts").document(receivedId.toString()).update(updates).await()
-            RepoResult.Success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, docPath)
-            RepoResult.Success(Unit)
-        }
+        return RepoResult.Success(Unit)
     }
 
     suspend fun deleteReceivedAmount(
@@ -1080,65 +1334,119 @@ class YardExpenseRepository(
         if (!activeActor.isManager) {
             return RepoResult.Error("الحذف مسموح للمدير فقط")
         }
-        val docPath = "received_amounts/${entity.id}"
+
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        if (fs != null && uid != null) {
+            val docId = receivedDocIdsById[entity.id] ?: entity.id.toString()
+            return try {
+                fs.collection("received_amounts").document(docId).delete().await()
+                receivedDocIdsById.remove(entity.id)
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.DELETE, "received_amounts/$docId")
+                RepoResult.Error("تعذر حذف المبلغ المستلم من السحابة")
+            }
+        }
+
         return try {
             receivedAmountDao.deleteReceivedAmount(entity)
-            val fs = firestore
-            if (fs != null && currentCloudUidOrNull() != null) {
-                fs.collection("received_amounts").document(entity.id.toString()).delete().await()
-            }
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.DELETE, docPath)
-            RepoResult.Success(Unit)
+            RepoResult.Error("تعذر حذف المبلغ المستلم")
         }
     }
 
     suspend fun markNotificationRead(id: Long) {
-        notificationDao.markAsRead(id)
-        val fs = firestore ?: return
-        if (currentCloudUidOrNull() == null) return
-        try {
-            fs.collection("notifications").document(id.toString()).update(
-                mapOf(
-                    "read" to true,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-            ).await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications/$id")
-        }
-    }
-
-    suspend fun markAllNotificationsRead() {
-        notificationDao.markAllAsRead()
-        val fs = firestore ?: return
-        val uid = currentCloudUidOrNull() ?: return
-        try {
-            val query = if (FirebaseService.isBootstrappedManager(auth?.currentUser)) {
-                fs.collection("notifications").whereEqualTo("read", false)
-            } else {
-                fs.collection("notifications")
-                    .whereEqualTo("ownerUid", uid)
-                    .whereEqualTo("read", false)
-            }
-            val unread = query.get().await()
-            for (doc in unread.documents) {
-                doc.reference.update(
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (fs != null && uid != null) {
+            val docId = notificationDocIdsById[id] ?: id.toString()
+            try {
+                fs.collection("notifications").document(docId).update(
                     mapOf(
                         "read" to true,
                         "updatedAt" to FieldValue.serverTimestamp(),
                     ),
                 ).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications/$docId")
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications")
+            return
+        }
+        if (!requireCloudSync) {
+            notificationDao.markAsRead(id)
+        }
+    }
+
+    suspend fun markAllNotificationsRead() {
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (fs != null && uid != null) {
+            try {
+                val query = if (FirebaseService.isBootstrappedManager(auth?.currentUser)) {
+                    fs.collection("notifications").whereEqualTo("read", false)
+                } else {
+                    fs.collection("notifications")
+                        .whereEqualTo("ownerUid", uid)
+                        .whereEqualTo("read", false)
+                }
+                val unread = query.get().await()
+                for (doc in unread.documents) {
+                    doc.reference.update(
+                        mapOf(
+                            "read" to true,
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    ).await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "notifications")
+            }
+            return
+        }
+        if (!requireCloudSync) {
+            notificationDao.markAllAsRead()
+        }
+    }
+
+    /**
+     * Called immediately after Google Cloud Sign-In succeeds or changes so all real-time
+     * Firestore listeners immediately re-attach with the verified Firebase user token.
+     */
+    suspend fun refreshCloudSession(firebaseUser: FirebaseUser? = auth?.currentUser) {
+        ensureSeeded(firebaseUser)
+        val existingSession = sessionDao.getSession()
+        val activeUser = existingSession?.let { userDao.getUserById(it.loggedInUserId) }
+        if (activeUser != null && activeUser.isActive) {
+            activateSessionForUser(activeUser, firebaseUser)
+        } else {
+            _cloudSyncStateFlow.value = if (firebaseUser == null) {
+                CloudSyncState(
+                    status = CloudSyncStatus.DISCONNECTED,
+                    message = CLOUD_REQUIRED_MESSAGE,
+                )
+            } else {
+                val isCloudMgr = FirebaseService.isBootstrappedManager(firebaseUser)
+                CloudSyncState(
+                    status = if (isCloudMgr) CloudSyncStatus.CONNECTED_MANAGER else CloudSyncStatus.CONNECTED_SCOPED,
+                    userEmail = firebaseUser.email,
+                    message = "متصل بالمزامنة السحابية المباشرة",
+                    isCloudManager = isCloudMgr,
+                )
+            }
         }
     }
 
@@ -1526,6 +1834,7 @@ class YardExpenseRepository(
         const val INVALID_CREDENTIALS_MESSAGE = "اسم المستخدم أو الرمز غير صحيح"
         const val PASSWORD_NOT_SET_MESSAGE = "لم يتم تعيين رمز دخول لهذا الحساب بعد. يرجى من المدير العام تعيين الرمز من صفحة إدارة الحسابات."
         const val ACCOUNT_DISABLED_MESSAGE = "هذا الحساب موقوف حالياً، يرجى التواصل مع المدير"
+        const val CLOUD_REQUIRED_MESSAGE = "المزامنة السحابية غير متصلة حالياً. اضغط «ربط السحابة (Google)» حتى تظهر مصاريف كل الساحات مباشرة لدى المدير غسان ولا تضيع محلياً."
         private const val MAX_AMOUNT_IQD = 1_000_000_000_000L
     }
 }

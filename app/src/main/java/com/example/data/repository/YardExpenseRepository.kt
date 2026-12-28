@@ -1264,11 +1264,20 @@ class YardExpenseRepository(
         source: ReceivedSource,
         amountIqd: Long,
         noteRaw: String,
+        customSourceTitleRaw: String = "",
     ): RepoResult<Long> {
         val activeActor = requireActiveActor(actor)
             ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
         if (amountIqd !in 1L..MAX_AMOUNT_IQD) {
             return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
+        }
+        val customSourceTitle = if (source == ReceivedSource.OTHER) {
+            customSourceTitleRaw.trim().take(150)
+        } else {
+            ""
+        }
+        if (source == ReceivedSource.OTHER && customSourceTitle.isBlank()) {
+            return RepoResult.Error("اكتب عنوان الاستلام")
         }
 
         val targetYardId = if (activeActor.isManager) {
@@ -1291,6 +1300,7 @@ class YardExpenseRepository(
                 .take(100)
         }
         val numericYardId: Long = yard.id
+        val sourceLabel = if (source == ReceivedSource.OTHER) customSourceTitle else source.arabicLabel
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
@@ -1310,6 +1320,7 @@ class YardExpenseRepository(
                     "yardNameSnapshot" to normalizedYardName,
                     "userNameSnapshot" to actorDisplay,
                     "source" to source.name,
+                    "customSourceTitle" to customSourceTitle,
                     "amountIqd" to amountIqd,
                     "note" to note,
                     "audited" to false,
@@ -1323,7 +1334,7 @@ class YardExpenseRepository(
                     val notifDocRef = fs.collection("notifications").document()
                     val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocRef.id)
                     val summaryNote = buildString {
-                        append("مبلغ مستلم من ${source.arabicLabel}")
+                        append("مبلغ مستلم: $sourceLabel")
                         if (note.isNotBlank()) append(" • $note")
                     }.take(500)
                     val notifMap = mapOf<String, Any>(
@@ -1360,6 +1371,7 @@ class YardExpenseRepository(
                     yardNameSnapshot = normalizedYardName,
                     userNameSnapshot = actorDisplay,
                     source = source.name,
+                    customSourceTitle = customSourceTitle,
                     amountIqd = amountIqd,
                     note = note,
                     isAudited = false,
@@ -1370,7 +1382,7 @@ class YardExpenseRepository(
             )
             if (!activeActor.isManager) {
                 val summaryNote = buildString {
-                    append("مبلغ مستلم من ${source.arabicLabel}")
+                    append("مبلغ مستلم: $sourceLabel")
                     if (note.isNotBlank()) append(" • $note")
                 }.take(500)
                 notificationDao.insertNotification(
@@ -1389,6 +1401,128 @@ class YardExpenseRepository(
             id
         }
         return RepoResult.Success(insertedId)
+    }
+
+    suspend fun updateReceivedAmount(
+        actor: UserEntity,
+        receivedId: Long,
+        newSource: ReceivedSource,
+        newCustomSourceTitleRaw: String,
+        newAmountIqd: Long,
+        newNoteRaw: String,
+        newYardId: Long? = null,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+
+        if (newAmountIqd !in 1L..MAX_AMOUNT_IQD) {
+            return RepoResult.Error("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)")
+        }
+        val cleanCustomTitle = if (newSource == ReceivedSource.OTHER) {
+            newCustomSourceTitleRaw.trim().take(150)
+        } else {
+            ""
+        }
+        if (newSource == ReceivedSource.OTHER && cleanCustomTitle.isBlank()) {
+            return RepoResult.Error("اكتب عنوان الاستلام")
+        }
+
+        val fs = firestore
+        val uid = currentCloudUidOrNull()
+        if (requireCloudSync && (fs == null || uid == null)) {
+            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
+        }
+
+        val cloudMode = fs != null && uid != null
+        val existing = if (activeActor.isManager) {
+            if (cloudMode) {
+                _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
+                    ?: remoteReceivedByDocId.values.firstOrNull { it.id == receivedId }
+            } else {
+                receivedAmountDao.getReceivedAmountById(receivedId)
+                    ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
+            }
+        } else {
+            val yardId = activeActor.assignedYardId
+                ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            val candidate = if (cloudMode) {
+                _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
+            } else {
+                receivedAmountDao.getReceivedAmountById(receivedId)
+                    ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
+            }
+            candidate?.takeIf { it.yardId == yardId && it.userId == activeActor.id }
+        } ?: return RepoResult.Error("لا يمكنك تعديل سجل يخص ساحة أخرى")
+
+        val cleanNote = newNoteRaw.trim().take(500)
+        val reassignedYard = if (activeActor.isManager && newYardId != null && newYardId != existing.yardId) {
+            _yardsFlow.value.firstOrNull { it.id == newYardId }
+                ?: yardDao.getYardById(newYardId)
+                ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+        } else {
+            null
+        }
+
+        if (cloudMode && fs != null) {
+            val docId = receivedDocIdsById[receivedId] ?: receivedId.toString()
+            return try {
+                val updates = buildMap<String, Any> {
+                    put("source", newSource.name)
+                    put("customSourceTitle", cleanCustomTitle)
+                    put("amountIqd", newAmountIqd)
+                    put("note", cleanNote)
+                    if (reassignedYard != null) {
+                        put("yardId", reassignedYard.id)
+                        put("yardNameSnapshot", reassignedYard.name.trim().take(100))
+                    }
+                    if (existing.isAudited) {
+                        put("audited", false)
+                        put("auditedByName", FieldValue.delete())
+                        put("auditedAt", FieldValue.delete())
+                    }
+                    put("updatedAt", FieldValue.serverTimestamp())
+                }
+                fs.collection("received_amounts").document(docId).update(updates).await()
+                RepoResult.Success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "received_amounts/$docId")
+                RepoResult.Error("تعذر تعديل المبلغ المستلم في السحابة")
+            }
+        }
+
+        val updatedRows = if (activeActor.isManager) {
+            receivedAmountDao.updateReceivedAmount(
+                existing.copy(
+                    yardId = reassignedYard?.id ?: existing.yardId,
+                    yardNameSnapshot = reassignedYard?.name?.trim() ?: existing.yardNameSnapshot,
+                    source = newSource.name,
+                    customSourceTitle = cleanCustomTitle,
+                    amountIqd = newAmountIqd,
+                    note = cleanNote,
+                    isAudited = false,
+                    auditedByName = null,
+                    auditedAt = null,
+                ),
+            )
+        } else {
+            val yardId = activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
+            receivedAmountDao.updateReceivedAmountForOwner(
+                id = existing.id,
+                yardId = yardId,
+                userId = activeActor.id,
+                source = newSource.name,
+                customSourceTitle = cleanCustomTitle,
+                amountIqd = newAmountIqd,
+                note = cleanNote,
+            )
+        }
+        return if (updatedRows == 0) {
+            RepoResult.Error("لا يمكنك تعديل سجل يخص ساحة أخرى")
+        } else {
+            RepoResult.Success(Unit)
+        }
     }
 
     suspend fun setReceivedAmountAudit(
@@ -1449,8 +1583,8 @@ class YardExpenseRepository(
     ): RepoResult<Unit> {
         val activeActor = requireActiveActor(actor)
             ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
-        if (!activeActor.isManager) {
-            return RepoResult.Error("الحذف مسموح للمدير فقط")
+        if (!activeActor.isManager && (entity.yardId != activeActor.assignedYardId || entity.userId != activeActor.id)) {
+            return RepoResult.Error("لا يمكنك حذف سجل يخص ساحة أخرى")
         }
 
         val fs = firestore
@@ -1474,7 +1608,16 @@ class YardExpenseRepository(
         }
 
         return try {
-            receivedAmountDao.deleteReceivedAmount(entity)
+            if (activeActor.isManager) {
+                receivedAmountDao.deleteReceivedAmount(entity)
+            } else {
+                val yardId = activeActor.assignedYardId
+                    ?: return RepoResult.Error("لا يمكنك حذف سجل يخص ساحة أخرى")
+                val deletedRows = receivedAmountDao.deleteReceivedAmountByOwner(entity.id, yardId, activeActor.id)
+                if (deletedRows == 0) {
+                    return RepoResult.Error("لا يمكنك حذف سجل يخص ساحة أخرى")
+                }
+            }
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
             throw e

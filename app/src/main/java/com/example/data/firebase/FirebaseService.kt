@@ -72,6 +72,7 @@ data class FirestoreReceivedAmount(
     val yardNameSnapshot: String = "",
     val userNameSnapshot: String = "",
     val source: String = ReceivedSource.EXCHANGE.name,
+    val customSourceTitle: String = "",
     val amountIqd: Long = 0L,
     val note: String = "",
     val audited: Boolean = false,
@@ -440,6 +441,7 @@ object FirebaseService {
             val amountIqd = readLong(doc, "amountIqd", 0L).coerceAtLeast(0L)
             val yardName = readString(doc, "yardNameSnapshot").ifBlank { "ساحة" }
             val userName = readString(doc, "userNameSnapshot")
+            val customSourceTitle = readString(doc, "customSourceTitle")
             val note = readString(doc, "note")
             val audited = readBoolean(doc, "audited", false)
             val auditedByName = readString(doc, "auditedByName").ifBlank { null }
@@ -452,6 +454,7 @@ object FirebaseService {
                 yardNameSnapshot = yardName,
                 userNameSnapshot = userName,
                 source = safeSource.name,
+                customSourceTitle = customSourceTitle,
                 amountIqd = amountIqd,
                 note = note,
                 isAudited = audited,

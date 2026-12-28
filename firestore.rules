@@ -42,7 +42,7 @@ service cloud.firestore {
     }
 
     function isValidReceivedSource(src) {
-      return src is string && src in ['EXCHANGE', 'MANAGER'];
+      return src is string && src in ['EXCHANGE', 'MANAGER', 'OTHER'];
     }
 
     // --- Entity Validation Blueprints ---
@@ -112,6 +112,8 @@ service cloud.firestore {
         data.yardNameSnapshot is string && data.yardNameSnapshot.size() >= 1 && data.yardNameSnapshot.size() <= 100 &&
         data.userNameSnapshot is string && data.userNameSnapshot.size() >= 1 && data.userNameSnapshot.size() <= 100 &&
         isValidReceivedSource(data.source) &&
+        (!('customSourceTitle' in data) || (data.customSourceTitle is string && data.customSourceTitle.size() <= 150)) &&
+        (data.source != 'OTHER' || ('customSourceTitle' in data && data.customSourceTitle is string && data.customSourceTitle.size() >= 1 && data.customSourceTitle.size() <= 150 && data.customSourceTitle.matches('.*\\S.*'))) &&
         data.amountIqd is int && data.amountIqd >= 1 && data.amountIqd <= 1000000000000 &&
         data.note is string && data.note.size() <= 500 &&
         data.audited is bool &&
@@ -266,7 +268,7 @@ service cloud.firestore {
         (existing().ownerUid == request.auth.uid || isBootstrappedManager());
     }
 
-    // Received Amounts (owner sees/creates own; manager sees/audits/deletes all)
+    // Received Amounts (owner sees/creates/edits/deletes own; manager sees/edits/audits/deletes all)
     match /received_amounts/{receivedId} {
       allow get: if isSignedIn() && isValidId(receivedId) &&
         (existing().ownerUid == request.auth.uid || isBootstrappedManager());
@@ -284,24 +286,41 @@ service cloud.firestore {
         ]) &&
         incoming().keys().hasOnly([
           'ownerUid', 'numericId', 'yardId', 'userId',
-          'yardNameSnapshot', 'userNameSnapshot', 'source',
+          'yardNameSnapshot', 'userNameSnapshot', 'source', 'customSourceTitle',
           'amountIqd', 'note', 'audited', 'auditedByName', 'auditedAt',
           'createdAt', 'updatedAt'
         ]);
 
       allow update: if isSignedIn() && isValidId(receivedId) &&
         isValidReceivedAmount(incoming()) &&
-        isBootstrappedManager() &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().numericId == existing().numericId &&
-        incoming().yardId == existing().yardId &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'audited', 'auditedByName', 'auditedAt', 'updatedAt'
-        ]);
+        (
+          (
+            isBootstrappedManager() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'yardId', 'yardNameSnapshot', 'source', 'customSourceTitle',
+              'amountIqd', 'note', 'audited', 'auditedByName', 'auditedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().yardId == existing().yardId &&
+            incoming().yardNameSnapshot == existing().yardNameSnapshot &&
+            incoming().audited == false &&
+            !('auditedByName' in incoming()) &&
+            !('auditedAt' in incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'source', 'customSourceTitle', 'amountIqd', 'note',
+              'audited', 'auditedByName', 'auditedAt', 'updatedAt'
+            ])
+          )
+        );
 
-      allow delete: if isSignedIn() && isValidId(receivedId) && isBootstrappedManager();
+      allow delete: if isSignedIn() && isValidId(receivedId) &&
+        (existing().ownerUid == request.auth.uid || isBootstrappedManager());
     }
 
     // Notifications (owner creates for own actions; manager reads/marks read/deletes)

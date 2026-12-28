@@ -216,6 +216,11 @@ data class YardExpensesUiState(
             .filter { it.source == ReceivedSource.MANAGER.name }
             .sumOf { it.amountIqd }
 
+    val totalReceivedFromOther: Long
+        get() = visibleReceivedForRole
+            .filter { it.source == ReceivedSource.OTHER.name }
+            .sumOf { it.amountIqd }
+
     val totalExpensesAll: Long
         get() = visibleExpensesForRole.sumOf { it.amountIqd }
 
@@ -951,27 +956,85 @@ class MainViewModel(
         }
     }
 
-    // Received Amounts (Incoming funds from Exchange / Manager)
+    // Received Amounts (Incoming funds from Exchange / Manager / Other)
     fun recordReceivedAmount(
         selectedYardId: Long,
         source: ReceivedSource,
         amountText: String,
         note: String,
+        customSourceTitle: String = "",
     ) {
         val actor = uiState.value.currentUser ?: return
+        val cleanCustomTitle = if (source == ReceivedSource.OTHER) customSourceTitle.trim() else ""
+        if (source == ReceivedSource.OTHER && cleanCustomTitle.isBlank()) {
+            _events.tryEmit(UiEvent.ShowMessage("اكتب عنوان الاستلام", isError = true))
+            return
+        }
         val amount = FormatUtils.parsePositiveIqd(amountText)
         if (amount == null) {
             _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", isError = true))
             return
         }
         viewModelScope.launch {
-            when (val result = repository.recordReceivedAmount(actor, selectedYardId, source, amount, note)) {
+            when (
+                val result = repository.recordReceivedAmount(
+                    actor = actor,
+                    selectedYardId = selectedYardId,
+                    source = source,
+                    amountIqd = amount,
+                    noteRaw = note,
+                    customSourceTitleRaw = cleanCustomTitle,
+                )
+            ) {
                 is RepoResult.Success -> {
+                    val label = if (source == ReceivedSource.OTHER) cleanCustomTitle else source.arabicLabel
                     _events.tryEmit(
                         UiEvent.ShowMessage(
-                            "تم تسجيل مبلغ مستلم ${FormatUtils.formatIqd(amount)} (${source.arabicLabel})",
+                            "تم تسجيل مبلغ مستلم ${FormatUtils.formatIqd(amount)} ($label)",
                         ),
                     )
+                }
+
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun updateReceivedAmount(
+        receivedId: Long,
+        source: ReceivedSource,
+        customSourceTitle: String,
+        amountText: String,
+        note: String,
+        newYardId: Long? = null,
+    ) {
+        val actor = uiState.value.currentUser ?: return
+        val cleanCustomTitle = if (source == ReceivedSource.OTHER) customSourceTitle.trim() else ""
+        if (source == ReceivedSource.OTHER && cleanCustomTitle.isBlank()) {
+            _events.tryEmit(UiEvent.ShowMessage("اكتب عنوان الاستلام", isError = true))
+            return
+        }
+        val amount = FormatUtils.parsePositiveIqd(amountText)
+        if (amount == null) {
+            _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", isError = true))
+            return
+        }
+        viewModelScope.launch {
+            when (
+                val result = repository.updateReceivedAmount(
+                    actor = actor,
+                    receivedId = receivedId,
+                    newSource = source,
+                    newCustomSourceTitleRaw = cleanCustomTitle,
+                    newAmountIqd = amount,
+                    newNoteRaw = note,
+                    newYardId = newYardId,
+                )
+            ) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم تعديل المبلغ المستلم بنجاح"))
                 }
 
                 is RepoResult.Error -> {
@@ -1007,8 +1070,8 @@ class MainViewModel(
 
     fun deleteReceivedAmount(entity: ReceivedAmountEntity) {
         val actor = uiState.value.currentUser ?: return
-        if (!actor.isManager) {
-            _events.tryEmit(UiEvent.ShowMessage("الحذف مسموح للمدير فقط", isError = true))
+        if (!actor.isManager && (entity.yardId != actor.assignedYardId || entity.userId != actor.id)) {
+            _events.tryEmit(UiEvent.ShowMessage("لا يمكنك حذف سجل يخص ساحة أخرى", isError = true))
             return
         }
         viewModelScope.launch {

@@ -35,6 +35,8 @@ val ExchangeSourceBg = Color(0xFFE0F0FF)
 val ExchangeSourceText = Color(0xFF0B4F8A)
 val ManagerSourceBg = Color(0xFFE6F4E8)
 val ManagerSourceText = Color(0xFF005B26)
+val OtherSourceBg = Color(0xFFF3E8FF)
+val OtherSourceText = Color(0xFF6B21A8)
 
 // Dark Palette (matched to Design System swatch card)
 val DarkPrimaryGreen = Color(0xFF79DB8D)

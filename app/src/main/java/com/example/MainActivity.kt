@@ -374,6 +374,7 @@ private fun YardExpensesApp(
                         uiState = uiState,
                         onBack = viewModel::navigateBack,
                         onRecordReceived = viewModel::recordReceivedAmount,
+                        onEditReceived = viewModel::updateReceivedAmount,
                         onToggleAudit = viewModel::toggleReceivedAudit,
                         onDeleteReceived = viewModel::deleteReceivedAmount,
                         onSourceFilterChange = viewModel::updateReceivedSourceFilter,

@@ -2,12 +2,15 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,14 +24,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CurrencyExchange
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Print
@@ -73,10 +80,14 @@ import com.example.ui.components.PillBadge
 import com.example.ui.components.ScreenTopBar
 import com.example.ui.theme.DeletePillBackground
 import com.example.ui.theme.DeletePillText
+import com.example.ui.theme.EditChipBg
+import com.example.ui.theme.EditChipText
 import com.example.ui.theme.ExchangeSourceBg
 import com.example.ui.theme.ExchangeSourceText
 import com.example.ui.theme.ManagerSourceBg
 import com.example.ui.theme.ManagerSourceText
+import com.example.ui.theme.OtherSourceBg
+import com.example.ui.theme.OtherSourceText
 import com.example.util.ExpensePdfExporter
 import com.example.util.FormatUtils
 import com.example.util.ReceivedPdfReportRequest
@@ -85,13 +96,14 @@ import com.example.util.ReceivedPdfReportRequest
 fun ReceivedAmountsScreen(
     uiState: YardExpensesUiState,
     onBack: () -> Unit,
-    onRecordReceived: (yardId: Long, source: ReceivedSource, amountText: String, note: String) -> Unit,
+    onRecordReceived: (yardId: Long, source: ReceivedSource, amountText: String, note: String, customSourceTitle: String) -> Unit,
     onToggleAudit: (ReceivedAmountEntity) -> Unit,
     onDeleteReceived: (ReceivedAmountEntity) -> Unit,
     onSourceFilterChange: (ReceivedSource?) -> Unit,
     onYardFilterChange: (Long?) -> Unit,
     onDateFilterChange: (DateFilter) -> Unit,
     onAuditFilterChange: (AuditFilter) -> Unit,
+    onEditReceived: (receivedId: Long, source: ReceivedSource, customSourceTitle: String, amountText: String, note: String, newYardId: Long?) -> Unit = { _, _, _, _, _, _ -> },
 ) {
     BackHandler(onBack = onBack)
 
@@ -101,10 +113,11 @@ fun ReceivedAmountsScreen(
     val items = uiState.filteredReceivedAmounts
 
     var showRecordDialog by remember { mutableStateOf(false) }
+    var editingItem by remember { mutableStateOf<ReceivedAmountEntity?>(null) }
     var deletingItem by remember { mutableStateOf<ReceivedAmountEntity?>(null) }
 
     val subtitle = if (uiState.isManager) {
-        "${user.roleArabicLabel} • ${user.fullName} • كل الساحات (البورصة / المدير)"
+        "${user.roleArabicLabel} • ${user.fullName} • كل الساحات (البورصة / المدير / أخرى)"
     } else {
         val yardName = uiState.assignedYard?.name ?: "غير مخصصة"
         "${user.fullName} • وارداتك فقط ($yardName)"
@@ -137,6 +150,9 @@ fun ReceivedAmountsScreen(
             managerTotal = items
                 .filter { it.source == ReceivedSource.MANAGER.name }
                 .sumOf { it.amountIqd },
+            otherTotal = items
+                .filter { it.source == ReceivedSource.OTHER.name }
+                .sumOf { it.amountIqd },
             netBalanceIqd = uiState.netBalanceIqd,
         )
     }
@@ -166,7 +182,9 @@ fun ReceivedAmountsScreen(
             )
 
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("received_amounts_lazy_column"),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -228,11 +246,11 @@ fun ReceivedAmountsScreen(
                     }
                 }
 
-                // Source Breakdown Pills: Exchange vs Manager
+                // Source Breakdown Pills: Exchange vs Manager vs Other
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         SourceSummaryCard(
                             label = "من البورصة",
@@ -265,6 +283,22 @@ fun ReceivedAmountsScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("filter_source_manager_card"),
+                        )
+                        SourceSummaryCard(
+                            label = "أخرى",
+                            amountIqd = uiState.totalReceivedFromOther,
+                            icon = Icons.Rounded.EditNote,
+                            bgColor = OtherSourceBg,
+                            contentColor = OtherSourceText,
+                            isSelected = filters.sourceFilter == ReceivedSource.OTHER,
+                            onClick = {
+                                onSourceFilterChange(
+                                    if (filters.sourceFilter == ReceivedSource.OTHER) null else ReceivedSource.OTHER,
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("filter_source_other_card"),
                         )
                     }
                 }
@@ -477,15 +511,19 @@ fun ReceivedAmountsScreen(
                         EmptyStateCard(
                             icon = Icons.Rounded.AccountBalance,
                             title = "لا توجد مبالغ مستلمة مطابقة",
-                            subtitle = "اضغط على «تسجيل مبلغ مستلم» لإضافة الوارد وتحديد الجهة (البورصة أو المدير).",
+                            subtitle = "اضغط على «تسجيل مبلغ مستلم» لإضافة الوارد وتحديد الجهة (البورصة أو المدير أو أخرى).",
                         )
                     }
                 } else {
                     items(items, key = { it.id }) { entry ->
+                        val canModify = uiState.isManager || (entry.yardId == user.assignedYardId && entry.userId == user.id)
                         ReceivedAmountCard(
                             item = entry,
                             isManager = uiState.isManager,
+                            canEdit = canModify,
+                            canDelete = canModify,
                             onToggleAudit = { onToggleAudit(entry) },
+                            onEdit = { editingItem = entry },
                             onDelete = { deletingItem = entry },
                         )
                     }
@@ -497,46 +535,66 @@ fun ReceivedAmountsScreen(
     }
 
     if (showRecordDialog) {
-        RecordReceivedDialog(
+        ReceivedAmountFormDialog(
+            initialItem = null,
             isManager = uiState.isManager,
             yards = uiState.yards,
             assignedYard = uiState.assignedYard,
             onDismiss = { showRecordDialog = false },
-            onSave = { yardId, source, amountText, note ->
-                onRecordReceived(yardId, source, amountText, note)
+            onSave = { yardId, source, customSourceTitle, amountText, note ->
+                onRecordReceived(yardId, source, amountText, note, customSourceTitle)
                 showRecordDialog = false
             },
         )
     }
 
-    if (uiState.isManager) {
-        deletingItem?.let { entity ->
-            AlertDialog(
-                onDismissRequest = { deletingItem = null },
-                title = { Text("تأكيد الحذف") },
-                text = { Text("هل انت متأكد من حذف هذا المبلغ المستلم؟") },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onDeleteReceived(entity)
-                            deletingItem = null
-                        },
-                        modifier = Modifier.testTag("confirm_delete_received"),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.delete_action),
-                            color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { deletingItem = null }) {
-                        Text(stringResource(R.string.cancel_action))
-                    }
-                },
-            )
-        }
+    editingItem?.let { entity ->
+        ReceivedAmountFormDialog(
+            initialItem = entity,
+            isManager = uiState.isManager,
+            yards = uiState.yards,
+            assignedYard = uiState.assignedYard,
+            onDismiss = { editingItem = null },
+            onSave = { yardId, source, customSourceTitle, amountText, note ->
+                onEditReceived(
+                    entity.id,
+                    source,
+                    customSourceTitle,
+                    amountText,
+                    note,
+                    if (uiState.isManager) yardId else null,
+                )
+                editingItem = null
+            },
+        )
+    }
+
+    deletingItem?.let { entity ->
+        AlertDialog(
+            onDismissRequest = { deletingItem = null },
+            title = { Text("تأكيد الحذف") },
+            text = { Text("هل انت متأكد من حذف هذا المبلغ المستلم؟") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteReceived(entity)
+                        deletingItem = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_received"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.delete_action),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingItem = null }) {
+                    Text(stringResource(R.string.cancel_action))
+                }
+            },
+        )
     }
 }
 
@@ -589,17 +647,37 @@ private fun SourceSummaryCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReceivedAmountCard(
     item: ReceivedAmountEntity,
     isManager: Boolean,
+    canEdit: Boolean,
+    canDelete: Boolean,
     onToggleAudit: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val source = ReceivedSource.fromKey(item.source)
-    val isExchange = source == ReceivedSource.EXCHANGE
-    val sourceBg = if (isExchange) ExchangeSourceBg else ManagerSourceBg
-    val sourceFg = if (isExchange) ExchangeSourceText else ManagerSourceText
+    val sourceBg = when (source) {
+        ReceivedSource.EXCHANGE -> ExchangeSourceBg
+        ReceivedSource.MANAGER -> ManagerSourceBg
+        ReceivedSource.OTHER -> OtherSourceBg
+    }
+    val sourceFg = when (source) {
+        ReceivedSource.EXCHANGE -> ExchangeSourceText
+        ReceivedSource.MANAGER -> ManagerSourceText
+        ReceivedSource.OTHER -> OtherSourceText
+    }
+    val sourceIcon = when (source) {
+        ReceivedSource.EXCHANGE -> Icons.Rounded.CurrencyExchange
+        ReceivedSource.MANAGER -> Icons.Rounded.Person
+        ReceivedSource.OTHER -> Icons.Rounded.EditNote
+    }
+    val sourceDisplayText = when (source) {
+        ReceivedSource.EXCHANGE, ReceivedSource.MANAGER -> "من ${source.arabicLabel}"
+        ReceivedSource.OTHER -> item.effectiveSourceLabel
+    }
 
     Surface(
         modifier = Modifier
@@ -626,7 +704,7 @@ private fun ReceivedAmountCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (isExchange) Icons.Rounded.CurrencyExchange else Icons.Rounded.Person,
+                        imageVector = sourceIcon,
                         contentDescription = null,
                         tint = sourceFg,
                         modifier = Modifier.size(22.dp),
@@ -636,9 +714,10 @@ private fun ReceivedAmountCard(
                 Spacer(modifier = Modifier.width(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = item.yardNameSnapshot,
@@ -647,11 +726,19 @@ private fun ReceivedAmountCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        PillBadge(
-                            text = "من ${source.arabicLabel}",
-                            containerColor = sourceBg,
-                            contentColor = sourceFg,
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = sourceBg,
+                        ) {
+                            Text(
+                                text = sourceDisplayText,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = sourceFg,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
@@ -703,15 +790,30 @@ private fun ReceivedAmountCard(
                         .testTag("received_audit_toggle_${item.id}"),
                 )
 
-                if (isManager) {
-                    ActionPillButton(
-                        text = stringResource(R.string.delete_action),
-                        icon = Icons.Rounded.DeleteOutline,
-                        onClick = onDelete,
-                        containerColor = DeletePillBackground,
-                        contentColor = DeletePillText,
-                        modifier = Modifier.testTag("delete_received_${item.id}"),
-                    )
+                if (canEdit || canDelete) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (canEdit) {
+                            ActionPillButton(
+                                text = stringResource(R.string.edit_action),
+                                icon = Icons.Rounded.Edit,
+                                onClick = onEdit,
+                                containerColor = EditChipBg,
+                                contentColor = EditChipText,
+                                modifier = Modifier.testTag("edit_received_${item.id}"),
+                            )
+                        }
+                        if (canDelete) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            ActionPillButton(
+                                text = stringResource(R.string.delete_action),
+                                icon = Icons.Rounded.DeleteOutline,
+                                onClick = onDelete,
+                                containerColor = DeletePillBackground,
+                                contentColor = DeletePillText,
+                                modifier = Modifier.testTag("delete_received_${item.id}"),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -719,38 +821,62 @@ private fun ReceivedAmountCard(
 }
 
 @Composable
-private fun RecordReceivedDialog(
+private fun ReceivedAmountFormDialog(
+    initialItem: ReceivedAmountEntity?,
     isManager: Boolean,
     yards: List<YardEntity>,
     assignedYard: YardEntity?,
     onDismiss: () -> Unit,
-    onSave: (yardId: Long, source: ReceivedSource, amountText: String, note: String) -> Unit,
+    onSave: (yardId: Long, source: ReceivedSource, customSourceTitle: String, amountText: String, note: String) -> Unit,
 ) {
-    var selectedYardId by remember(yards, assignedYard) {
-        mutableStateOf(if (isManager) yards.firstOrNull()?.id ?: 0L else assignedYard?.id ?: 0L)
+    val context = LocalContext.current
+    val isEditing = initialItem != null
+
+    var selectedYardId by remember(initialItem, yards, assignedYard) {
+        mutableStateOf(
+            initialItem?.yardId
+                ?: if (isManager) yards.firstOrNull()?.id ?: 0L else assignedYard?.id ?: 0L,
+        )
     }
-    var source by remember { mutableStateOf(ReceivedSource.EXCHANGE) }
-    var amountText by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
+    var source by remember(initialItem) {
+        mutableStateOf(
+            initialItem?.let { ReceivedSource.fromKey(it.source) } ?: ReceivedSource.EXCHANGE,
+        )
+    }
+    var customSourceTitle by remember(initialItem) {
+        mutableStateOf(initialItem?.customSourceTitle ?: "")
+    }
+    var amountText by remember(initialItem) {
+        mutableStateOf(initialItem?.amountIqd?.toString() ?: "")
+    }
+    var note by remember(initialItem) {
+        mutableStateOf(initialItem?.note ?: "")
+    }
+    var titleError by remember(initialItem) { mutableStateOf<String?>(null) }
+    var amountError by remember(initialItem) { mutableStateOf<String?>(null) }
     var yardMenuExpanded by remember { mutableStateOf(false) }
 
     val selectedYardName = if (isManager) {
-        yards.firstOrNull { it.id == selectedYardId }?.name ?: "اختر الساحة"
+        yards.firstOrNull { it.id == selectedYardId }?.name
+            ?: initialItem?.yardNameSnapshot
+            ?: "اختر الساحة"
     } else {
-        assignedYard?.name ?: "غير مخصصة"
+        assignedYard?.name ?: initialItem?.yardNameSnapshot ?: "غير مخصصة"
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "تسجيل مبلغ مستلم",
+                text = if (isEditing) "تعديل مبلغ مستلم" else "تسجيل مبلغ مستلم",
                 style = MaterialTheme.typography.titleLarge,
             )
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 // Yard selector (locked for Worker)
@@ -814,7 +940,7 @@ private fun RecordReceivedDialog(
                     }
                 }
 
-                // Source Toggle: البورصة / المدير
+                // Source Toggle: البورصة / المدير / أخرى
                 Text(
                     text = "جهة الاستلام (المصدر):",
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
@@ -822,7 +948,7 @@ private fun RecordReceivedDialog(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     ReceivedSource.entries.forEach { option ->
                         val isSelected = source == option
@@ -831,7 +957,12 @@ private fun RecordReceivedDialog(
                                 .weight(1f)
                                 .height(48.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { source = option }
+                                .clickable {
+                                    source = option
+                                    if (option != ReceivedSource.OTHER) {
+                                        titleError = null
+                                    }
+                                }
                                 .testTag("source_option_${option.name.lowercase()}"),
                             shape = RoundedCornerShape(12.dp),
                             color = if (isSelected) {
@@ -842,15 +973,17 @@ private fun RecordReceivedDialog(
                             border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
-                                    imageVector = if (option == ReceivedSource.EXCHANGE) {
-                                        Icons.Rounded.CurrencyExchange
-                                    } else {
-                                        Icons.Rounded.Person
+                                    imageVector = when (option) {
+                                        ReceivedSource.EXCHANGE -> Icons.Rounded.CurrencyExchange
+                                        ReceivedSource.MANAGER -> Icons.Rounded.Person
+                                        ReceivedSource.OTHER -> Icons.Rounded.EditNote
                                     },
                                     contentDescription = null,
                                     tint = if (isSelected) {
@@ -858,29 +991,55 @@ private fun RecordReceivedDialog(
                                     } else {
                                         MaterialTheme.colorScheme.primary
                                     },
-                                    modifier = Modifier.size(18.dp),
+                                    modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = option.arabicLabel,
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                     color = if (isSelected) {
                                         MaterialTheme.colorScheme.onPrimary
                                     } else {
                                         MaterialTheme.colorScheme.onSurface
                                     },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
                     }
                 }
 
+                AnimatedVisibility(visible = source == ReceivedSource.OTHER) {
+                    OutlinedTextField(
+                        value = customSourceTitle,
+                        onValueChange = { value ->
+                            customSourceTitle = value
+                            if (value.isNotBlank()) {
+                                titleError = null
+                            }
+                        },
+                        label = { Text("عنوان الاستلام") },
+                        placeholder = { Text("مثال: استلمتهن من ابن المدير") },
+                        isError = titleError != null,
+                        supportingText = titleError?.let { err -> { Text(err) } },
+                        maxLines = 2,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("received_custom_source_input"),
+                    )
+                }
+
                 OutlinedTextField(
                     value = amountText,
                     onValueChange = { value ->
                         amountText = value.filter { it.isDigit() || it == ',' || it == '،' }
+                        amountError = null
                     },
                     label = { Text(stringResource(R.string.amount_label)) },
+                    isError = amountError != null,
+                    supportingText = amountError?.let { err -> { Text(err) } },
                     trailingIcon = {
                         Text(
                             text = stringResource(R.string.currency_iqd),
@@ -912,7 +1071,20 @@ private fun RecordReceivedDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(selectedYardId, source, amountText, note) },
+                onClick = {
+                    val cleanTitle = if (source == ReceivedSource.OTHER) customSourceTitle.trim() else ""
+                    if (source == ReceivedSource.OTHER && cleanTitle.isBlank()) {
+                        titleError = "اكتب عنوان الاستلام"
+                        Toast.makeText(context, "اكتب عنوان الاستلام", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    if (FormatUtils.parsePositiveIqd(amountText) == null) {
+                        amountError = "يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)"
+                        Toast.makeText(context, "يرجى إدخال مبلغ صحيح (1 د.ع فأكثر)", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    onSave(selectedYardId, source, cleanTitle, amountText, note)
+                },
                 enabled = selectedYardId > 0L,
                 modifier = Modifier.testTag("save_received_button"),
             ) {

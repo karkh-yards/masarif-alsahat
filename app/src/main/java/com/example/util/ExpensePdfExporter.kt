@@ -48,6 +48,7 @@ data class ReceivedPdfReportRequest(
     val items: List<ReceivedAmountEntity>,
     val exchangeTotal: Long,
     val managerTotal: Long,
+    val otherTotal: Long = 0L,
     val netBalanceIqd: Long,
     val fileSlug: String = "received_amounts_report",
 )
@@ -125,9 +126,9 @@ object ExpensePdfExporter {
     private val receivedColumns = listOf(
         ColumnSpec("التاريخ والوقت", 112f),
         ColumnSpec("اسم الساحة", 112f),
-        ColumnSpec("الجهة (المصدر)", 88f),
+        ColumnSpec("الجهة (المصدر)", 116f),
         ColumnSpec("المبلغ (د.ع)", 108f),
-        ColumnSpec("التفاصيل / الملاحظة", 186f),
+        ColumnSpec("التفاصيل / الملاحظة", 158f),
         ColumnSpec("المسجل", 90f),
         ColumnSpec("التدقيق", 90f),
     )
@@ -272,9 +273,10 @@ object ExpensePdfExporter {
 
     private fun ReceivedPdfReportRequest.toSpec(): InternalPdfSpec {
         val summaryLine =
-            "من البورصة: ${FormatUtils.formatIqd(exchangeTotal)}   |   " +
-                "من المدير: ${FormatUtils.formatIqd(managerTotal)}   |   " +
-                "صافي الرصيد المتبقي: ${FormatUtils.formatIqd(netBalanceIqd)}"
+            "البورصة: ${FormatUtils.formatIqd(exchangeTotal)}   |   " +
+                "المدير: ${FormatUtils.formatIqd(managerTotal)}   |   " +
+                "أخرى: ${FormatUtils.formatIqd(otherTotal)}   |   " +
+                "الصافي: ${FormatUtils.formatIqd(netBalanceIqd)}"
         return InternalPdfSpec(
             title = title,
             totalLabel = totalLabel,
@@ -299,7 +301,7 @@ object ExpensePdfExporter {
                 listOf(
                     FormatUtils.formatTableDateTime(entry.createdAt).replace("\n", " • "),
                     entry.yardNameSnapshot,
-                    ReceivedSource.fromKey(entry.source).arabicLabel,
+                    entry.effectiveSourceLabel,
                     FormatUtils.formatIqd(entry.amountIqd),
                     entry.note.ifBlank { "—" },
                     entry.userNameSnapshot,

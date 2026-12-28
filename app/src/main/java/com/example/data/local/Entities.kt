@@ -33,7 +33,8 @@ enum class DateFilter(val arabicLabel: String) {
 
 enum class ReceivedSource(val arabicLabel: String) {
     EXCHANGE("البورصة"),
-    MANAGER("المدير");
+    MANAGER("المدير"),
+    OTHER("أخرى");
 
     companion object {
         fun fromKey(key: String): ReceivedSource {
@@ -152,13 +153,24 @@ data class ReceivedAmountEntity(
     val yardNameSnapshot: String,
     val userNameSnapshot: String,
     val source: String,
+    val customSourceTitle: String = "",
     val amountIqd: Long,
     val note: String,
     val isAudited: Boolean = false,
     val auditedByName: String? = null,
     val auditedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
-)
+) {
+    val effectiveSourceLabel: String
+        get() {
+            val parsed = ReceivedSource.fromKey(source)
+            return if (parsed == ReceivedSource.OTHER && customSourceTitle.isNotBlank()) {
+                customSourceTitle.trim()
+            } else {
+                parsed.arabicLabel
+            }
+        }
+}
 
 @Entity(
     tableName = "notifications",

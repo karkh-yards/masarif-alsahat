@@ -185,8 +185,12 @@
         },
         "source": {
           "type": "string",
-          "enum": ["EXCHANGE", "MANAGER"],
+          "enum": ["EXCHANGE", "MANAGER", "OTHER"],
           "description": "Source of received funds."
+        },
+        "customSourceTitle": {
+          "type": "string",
+          "description": "Custom label describing the received source when source is OTHER."
         },
         "amountIqd": {
           "type": "integer",

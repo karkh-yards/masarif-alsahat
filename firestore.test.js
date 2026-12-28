@@ -495,5 +495,81 @@ test("Only verified manager can edit yard currentEmployeeName, append change log
   );
 });
 
+test("Received amounts validate OTHER customSourceTitle and allow owner/manager edit and delete", async () => {
+  const managerDb = managerContext().firestore(DATABASE_ID);
+  const workerADb = testEnv.authenticatedContext(WORKER_A_UID).firestore(DATABASE_ID);
+  const workerBDb = testEnv.authenticatedContext(WORKER_B_UID).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 2000);
+
+  // OTHER without customSourceTitle rejected
+  await assertFails(
+    workerADb.collection("received_amounts").doc("rec_bad").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 301,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "حسنين",
+      source: "OTHER",
+      customSourceTitle: "   ",
+      amountIqd: 50000,
+      note: "",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // OTHER with valid customSourceTitle succeeds
+  await assertSucceeds(
+    workerADb.collection("received_amounts").doc("rec_ok").set({
+      ownerUid: WORKER_A_UID,
+      numericId: 302,
+      yardId: 1,
+      userId: 2,
+      yardNameSnapshot: "ساحة الدولي",
+      userNameSnapshot: "حسنين",
+      source: "OTHER",
+      customSourceTitle: "استلمتهن من ابن المدير",
+      amountIqd: 120000,
+      note: "تسليم مباشر",
+      audited: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Cross-user cannot edit or delete
+  await assertFails(
+    workerBDb.collection("received_amounts").doc("rec_ok").update({
+      amountIqd: 999,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(workerBDb.collection("received_amounts").doc("rec_ok").delete());
+
+  // Owner can edit customSourceTitle and amount
+  await assertSucceeds(
+    workerADb.collection("received_amounts").doc("rec_ok").update({
+      customSourceTitle: "من حسابي الخاص دين على الشركة",
+      amountIqd: 250000,
+      audited: false,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Manager can audit and delete
+  await assertSucceeds(
+    managerDb.collection("received_amounts").doc("rec_ok").update({
+      audited: true,
+      auditedByName: "غسان (مدير عام)",
+      auditedAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(workerADb.collection("received_amounts").doc("rec_ok").delete());
+});
+
+
 
 

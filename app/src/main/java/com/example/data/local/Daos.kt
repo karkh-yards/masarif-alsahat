@@ -169,8 +169,29 @@ interface ReceivedAmountDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertReceivedAmount(entity: ReceivedAmountEntity): Long
 
+    @Update
+    suspend fun updateReceivedAmount(entity: ReceivedAmountEntity): Int
+
+    @Query(
+        "UPDATE received_amounts SET source = :source, customSourceTitle = :customSourceTitle, " +
+            "amountIqd = :amountIqd, note = :note, isAudited = 0, auditedByName = NULL, auditedAt = NULL " +
+            "WHERE id = :id AND yardId = :yardId AND userId = :userId",
+    )
+    suspend fun updateReceivedAmountForOwner(
+        id: Long,
+        yardId: Long,
+        userId: Long,
+        source: String,
+        customSourceTitle: String,
+        amountIqd: Long,
+        note: String,
+    ): Int
+
     @Delete
     suspend fun deleteReceivedAmount(entity: ReceivedAmountEntity)
+
+    @Query("DELETE FROM received_amounts WHERE id = :id AND yardId = :yardId AND userId = :userId")
+    suspend fun deleteReceivedAmountByOwner(id: Long, yardId: Long, userId: Long): Int
 
     @Query(
         "UPDATE received_amounts SET isAudited = :audited, auditedByName = :auditorName, auditedAt = :auditedAt WHERE id = :id",

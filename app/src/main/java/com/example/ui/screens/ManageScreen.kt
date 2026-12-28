@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.EmployeeChangeLogEntity
 import com.example.data.local.UserEntity
+import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
 import com.example.data.repository.YardExpenseRepository
 import com.example.ui.YardExpensesUiState
@@ -102,6 +103,11 @@ fun ManageScreen(
     onDeleteWorker: (UserEntity) -> Unit,
     onUpdateManagerPassword: (targetManager: UserEntity, newPassword: String) -> Unit = { _, _ -> },
     onUpdateYardEmployeeName: (yardId: Long, newEmployeeName: String) -> Unit = { _, _ -> },
+    onAddSupervisor: (fullName: String, username: String, password: String) -> Unit = { _, _, _ -> },
+    onUpdateSupervisor: (supervisor: UserEntity, fullName: String, username: String, password: String, newRole: UserRole, newYardId: Long?) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleUserActive: (UserEntity) -> Unit = {},
+    onDeleteUser: (UserEntity) -> Unit = {},
+    onUpdateAccountRole: ((worker: UserEntity, fullName: String, phone: String, newPassword: String, yardId: Long, newRole: UserRole) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
 
@@ -118,6 +124,9 @@ fun ManageScreen(
     var accountToEdit by remember { mutableStateOf<UserEntity?>(null) }
     var accountToDelete by remember { mutableStateOf<UserEntity?>(null) }
     var managerToEditPassword by remember { mutableStateOf<UserEntity?>(null) }
+
+    var showAddSupervisorDialog by rememberSaveable { mutableStateOf(false) }
+    var supervisorToEdit by remember { mutableStateOf<UserEntity?>(null) }
 
     Box(
         modifier = Modifier
@@ -161,7 +170,7 @@ fun ManageScreen(
                             .testTag("manage_tab_yards"),
                     )
                     SegmentedTabButton(
-                        label = "الحسابات (${uiState.workers.size})",
+                        label = "الحسابات (${uiState.workers.size + uiState.supervisors.size})",
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
                         modifier = Modifier
@@ -230,6 +239,15 @@ fun ManageScreen(
                         }
                     }
                     item {
+                        SupervisorsSectionCard(
+                            supervisors = uiState.supervisors,
+                            onAddSupervisor = { showAddSupervisorDialog = true },
+                            onEditSupervisor = { sup -> supervisorToEdit = sup },
+                            onToggleActive = { sup -> onToggleUserActive(sup) },
+                            onDelete = { sup -> accountToDelete = sup },
+                        )
+                    }
+                    item {
                         DashedAddButton(
                             text = "إنشاء حساب ساحة جديد",
                             icon = Icons.Rounded.PersonAdd,
@@ -276,6 +294,28 @@ fun ManageScreen(
         )
     }
 
+    if (showAddSupervisorDialog) {
+        AddSupervisorDialog(
+            onDismiss = { showAddSupervisorDialog = false },
+            onCreate = { fullName, username, password ->
+                onAddSupervisor(fullName, username, password)
+                showAddSupervisorDialog = false
+            },
+        )
+    }
+
+    supervisorToEdit?.let { sup ->
+        EditSupervisorDialog(
+            supervisor = sup,
+            yards = uiState.yards,
+            onDismiss = { supervisorToEdit = null },
+            onSave = { fullName, username, newPassword, newRole, yardId ->
+                onUpdateSupervisor(sup, fullName, username, newPassword, newRole, yardId)
+                supervisorToEdit = null
+            },
+        )
+    }
+
     yardToDelete?.let { yard ->
         AlertDialog(
             onDismissRequest = { yardToDelete = null },
@@ -311,6 +351,10 @@ fun ManageScreen(
                 onCreateYardAccount(yardName, username, password, existingYardId)
                 showCreateAccountDialog = false
             },
+            onCreateSupervisor = { fullName, username, password ->
+                onAddSupervisor(fullName, username, password)
+                showCreateAccountDialog = false
+            },
         )
     }
 
@@ -319,8 +363,13 @@ fun ManageScreen(
             account = account,
             yards = uiState.yards,
             onDismiss = { accountToEdit = null },
-            onSave = { displayName, username, newPassword, yardId ->
-                onUpdateWorker(account, displayName, username, newPassword, yardId)
+            onSave = { displayName, username, newPassword, yardId, newRole ->
+                val handler = onUpdateAccountRole
+                if (handler != null) {
+                    handler(account, displayName, username, newPassword, yardId, newRole)
+                } else {
+                    onUpdateWorker(account, displayName, username, newPassword, yardId)
+                }
                 accountToEdit = null
             },
         )
@@ -329,12 +378,16 @@ fun ManageScreen(
     accountToDelete?.let { account ->
         AlertDialog(
             onDismissRequest = { accountToDelete = null },
-            title = { Text("حذف حساب ${account.username}") },
-            text = { Text("لن يتمكن هذا الحساب من تسجيل الدخول بعد الحذف، لكن جميع المصاريف المسجلة مسبقاً ستبقى محفوظة في السجل وتظهر للمدير.") },
+            title = { Text("حذف حساب ${account.fullName} (${account.username})") },
+            text = { Text("لن يتمكن هذا الحساب من تسجيل الدخول بعد الحذف، لكن جميع المصاريف وسجلات التدقيق المسجلة مسبقاً ستبقى محفوظة.") },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onDeleteWorker(account)
+                        if (account.isSupervisor) {
+                            onDeleteUser(account)
+                        } else {
+                            onDeleteWorker(account)
+                        }
                         accountToDelete = null
                     },
                     modifier = Modifier.testTag("confirm_delete_account_button"),
@@ -549,6 +602,385 @@ private fun EditManagerPasswordDialog(
                 onClick = { onSave(newPassword) },
                 enabled = newPassword.length >= 4,
                 modifier = Modifier.testTag("confirm_edit_manager_password_button"),
+            ) {
+                Text(stringResource(R.string.save_action))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel_action))
+            }
+        },
+    )
+}
+
+@Composable
+private fun SupervisorsSectionCard(
+    supervisors: List<UserEntity>,
+    onAddSupervisor: () -> Unit,
+    onEditSupervisor: (UserEntity) -> Unit,
+    onToggleActive: (UserEntity) -> Unit,
+    onDelete: (UserEntity) -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("supervisors_section_card"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AdminPanelSettings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        text = "حسابات المشرفين",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                ActionPillButton(
+                    text = "إضافة مشرف",
+                    icon = Icons.Rounded.PersonAdd,
+                    onClick = onAddSupervisor,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.testTag("add_supervisor_button"),
+                )
+            }
+
+            if (supervisors.isEmpty()) {
+                Text(
+                    text = "لا توجد حسابات مشرفين مضافة حالياً. يمكنك إضافة مشرف جديد لصلاحيات الإدارة والتدقيق.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                supervisors.forEach { sup ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("manage_supervisor_${sup.id}"),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = sup.fullName,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        PillBadge(
+                                            text = sup.roleArabicLabel,
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                        if (!sup.isActive) {
+                                            PillBadge(
+                                                text = "موقوف",
+                                                containerColor = DeletePillBackground,
+                                                contentColor = DeletePillText,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "اسم المستخدم: ${sup.username}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ActionPillButton(
+                                        text = if (sup.isActive) "إيقاف" else "تفعيل",
+                                        icon = if (sup.isActive) Icons.Rounded.Block else Icons.Rounded.CheckCircle,
+                                        onClick = { onToggleActive(sup) },
+                                        containerColor = if (sup.isActive) DeletePillBackground else PendingAuditBg,
+                                        contentColor = if (sup.isActive) DeletePillText else PendingAuditText,
+                                    )
+                                    ActionPillButton(
+                                        text = "تعديل",
+                                        icon = Icons.Rounded.Edit,
+                                        onClick = { onEditSupervisor(sup) },
+                                        containerColor = EditChipBg,
+                                        contentColor = EditChipText,
+                                    )
+                                    ActionPillButton(
+                                        text = "حذف",
+                                        icon = Icons.Rounded.DeleteOutline,
+                                        onClick = { onDelete(sup) },
+                                        containerColor = DeletePillBackground,
+                                        contentColor = DeletePillText,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddSupervisorDialog(
+    onDismiss: () -> Unit,
+    onCreate: (fullName: String, username: String, password: String) -> Unit,
+) {
+    var fullName by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("إضافة مشرف جديد") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = fullName,
+                    onValueChange = { fullName = it },
+                    label = { Text("الاسم الكامل للمشرف") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("اسم المستخدم (فريد لتسجيل الدخول)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("كلمة السر (4 أحرف أو أرقام على الأقل)") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = null,
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreate(fullName, username, password) },
+                enabled = fullName.trim().length >= 2 && username.trim().length >= 2 && password.length >= 4,
+                modifier = Modifier.testTag("confirm_add_supervisor_button"),
+            ) {
+                Text(stringResource(R.string.save_action))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel_action))
+            }
+        },
+    )
+}
+
+@Composable
+private fun EditSupervisorDialog(
+    supervisor: UserEntity,
+    yards: List<YardEntity>,
+    onDismiss: () -> Unit,
+    onSave: (fullName: String, username: String, newPassword: String, newRole: UserRole, yardId: Long?) -> Unit,
+) {
+    var fullName by remember(supervisor) { mutableStateOf(supervisor.fullName) }
+    var username by remember(supervisor) { mutableStateOf(supervisor.username) }
+    var newPassword by remember(supervisor) { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var selectedRole by remember(supervisor) {
+        mutableStateOf(if (supervisor.isSupervisor) UserRole.SUPERVISOR else UserRole.WORKER)
+    }
+    var selectedYardId by remember(supervisor, yards) {
+        mutableStateOf(
+            supervisor.assignedYardId?.takeIf { id -> yards.any { it.id == id } }
+                ?: yards.firstOrNull()?.id
+                ?: 0L,
+        )
+    }
+    var yardDropdownExpanded by remember { mutableStateOf(false) }
+    val selectedYardName = yards.firstOrNull { it.id == selectedYardId }?.name ?: "اختر الساحة"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("تعديل حساب: ${supervisor.fullName}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "الصلاحية",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SegmentedTabButton(
+                        label = "مشرف",
+                        selected = selectedRole == UserRole.SUPERVISOR,
+                        onClick = { selectedRole = UserRole.SUPERVISOR },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("role_option_supervisor"),
+                    )
+                    SegmentedTabButton(
+                        label = "حساب ساحة",
+                        selected = selectedRole == UserRole.WORKER,
+                        onClick = { selectedRole = UserRole.WORKER },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("role_option_worker"),
+                    )
+                }
+                OutlinedTextField(
+                    value = fullName,
+                    onValueChange = { fullName = it },
+                    label = { Text("الاسم الكامل") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("اسم المستخدم") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = newPassword,
+                    onValueChange = { newPassword = it },
+                    label = { Text("كلمة سر جديدة (اتركه فارغاً للإبقاء)") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = stringResource(R.string.cd_toggle_password),
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (selectedRole == UserRole.WORKER) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { yardDropdownExpanded = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = selectedYardName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = null,
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = yardDropdownExpanded,
+                            onDismissRequest = { yardDropdownExpanded = false },
+                        ) {
+                            yards.forEach { yard ->
+                                DropdownMenuItem(
+                                    text = { Text(yard.name) },
+                                    onClick = {
+                                        selectedYardId = yard.id
+                                        yardDropdownExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val passValid = newPassword.isEmpty() || newPassword.length >= 4
+            val yardValid = selectedRole == UserRole.SUPERVISOR || selectedYardId > 0L
+            Button(
+                onClick = {
+                    onSave(
+                        fullName,
+                        username,
+                        newPassword,
+                        selectedRole,
+                        if (selectedRole == UserRole.WORKER) selectedYardId else null,
+                    )
+                },
+                enabled = fullName.trim().length >= 2 && username.trim().length >= 2 && passValid && yardValid,
+                modifier = Modifier.testTag("confirm_edit_supervisor_button"),
             ) {
                 Text(stringResource(R.string.save_action))
             }
@@ -1029,7 +1461,10 @@ private fun CreateYardAccountDialog(
     yards: List<YardEntity>,
     onDismiss: () -> Unit,
     onCreate: (yardName: String, username: String, password: String, existingYardId: Long?) -> Unit,
+    onCreateSupervisor: (fullName: String, username: String, password: String) -> Unit = { _, _, _ -> },
 ) {
+    var selectedRole by remember { mutableStateOf(UserRole.WORKER) }
+    var supervisorFullName by remember { mutableStateOf("") }
     var createNewYard by remember { mutableStateOf(yards.isEmpty()) }
     var newYardName by remember { mutableStateOf("") }
     var selectedYardId by remember(yards) { mutableStateOf(yards.firstOrNull()?.id ?: 0L) }
@@ -1042,42 +1477,285 @@ private fun CreateYardAccountDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("إنشاء حساب ساحة جديد") },
+        title = { Text(if (selectedRole == UserRole.SUPERVISOR) "إضافة حساب مشرف جديد" else "إنشاء حساب ساحة جديد") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (yards.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        SegmentedTabButton(
-                            label = "ساحة موجودة",
-                            selected = !createNewYard,
-                            onClick = { createNewYard = false },
-                            modifier = Modifier.weight(1f),
-                        )
-                        SegmentedTabButton(
-                            label = "ساحة جديدة",
-                            selected = createNewYard,
-                            onClick = { createNewYard = true },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                Text(
+                    text = "الصلاحية",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SegmentedTabButton(
+                        label = "حساب ساحة",
+                        selected = selectedRole == UserRole.WORKER,
+                        onClick = { selectedRole = UserRole.WORKER },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("create_role_worker"),
+                    )
+                    SegmentedTabButton(
+                        label = "مشرف",
+                        selected = selectedRole == UserRole.SUPERVISOR,
+                        onClick = { selectedRole = UserRole.SUPERVISOR },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("create_role_supervisor"),
+                    )
                 }
 
-                if (createNewYard) {
+                if (selectedRole == UserRole.SUPERVISOR) {
                     OutlinedTextField(
-                        value = newYardName,
-                        onValueChange = { newYardName = it },
-                        label = { Text("اسم الساحة الجديدة") },
-                        placeholder = { Text("مثال: ساحة الدورة") },
+                        value = supervisorFullName,
+                        onValueChange = { supervisorFullName = it },
+                        label = { Text("الاسم الكامل للمشرف") },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("account_yard_name_input"),
+                            .testTag("create_supervisor_fullname_input"),
                     )
                 } else {
+                    if (yards.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            SegmentedTabButton(
+                                label = "ساحة موجودة",
+                                selected = !createNewYard,
+                                onClick = { createNewYard = false },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SegmentedTabButton(
+                                label = "ساحة جديدة",
+                                selected = createNewYard,
+                                onClick = { createNewYard = true },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    if (createNewYard) {
+                        OutlinedTextField(
+                            value = newYardName,
+                            onValueChange = { newYardName = it },
+                            label = { Text("اسم الساحة الجديدة") },
+                            placeholder = { Text("مثال: ساحة الدورة") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("account_yard_name_input"),
+                        )
+                    } else {
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { yardDropdownExpanded = true },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = selectedYardName,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = null,
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = yardDropdownExpanded,
+                                onDismissRequest = { yardDropdownExpanded = false },
+                            ) {
+                                yards.forEach { yard ->
+                                    DropdownMenuItem(
+                                        text = { Text(yard.name) },
+                                        onClick = {
+                                            selectedYardId = yard.id
+                                            yardDropdownExpanded = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("اسم المستخدم (فريد)") },
+                    placeholder = { Text(if (selectedRole == UserRole.SUPERVISOR) "مثال: supervisor1" else "مثال: yard_dawra") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("account_username_input"),
+                )
+
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("كلمة السر") },
+                    placeholder = { Text("4 أحرف أو أرقام على الأقل") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = stringResource(R.string.cd_toggle_password),
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("account_password_input"),
+                )
+            }
+        },
+        confirmButton = {
+            val roleSpecificValid = if (selectedRole == UserRole.SUPERVISOR) {
+                supervisorFullName.trim().length >= 2
+            } else {
+                if (createNewYard) newYardName.trim().length >= 2 else selectedYardId > 0L
+            }
+            Button(
+                onClick = {
+                    if (selectedRole == UserRole.SUPERVISOR) {
+                        onCreateSupervisor(supervisorFullName, username, password)
+                    } else if (createNewYard) {
+                        onCreate(newYardName, username, password, null)
+                    } else {
+                        onCreate(selectedYardName, username, password, selectedYardId)
+                    }
+                },
+                enabled = roleSpecificValid && username.trim().length >= 2 && password.length >= 4,
+                modifier = Modifier.testTag("confirm_create_account_button"),
+            ) {
+                Text(stringResource(R.string.save_action))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel_action))
+            }
+        },
+    )
+}
+
+@Composable
+private fun EditYardAccountDialog(
+    account: UserEntity,
+    yards: List<YardEntity>,
+    onDismiss: () -> Unit,
+    onSave: (displayName: String, username: String, newPassword: String, yardId: Long, newRole: UserRole) -> Unit,
+) {
+    var displayName by remember(account) { mutableStateOf(account.fullName) }
+    var username by remember(account) { mutableStateOf(account.username) }
+    var newPassword by remember(account) { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var selectedRole by remember(account) {
+        mutableStateOf(if (account.isSupervisor) UserRole.SUPERVISOR else UserRole.WORKER)
+    }
+    var selectedYardId by remember(account, yards) {
+        mutableStateOf(
+            account.assignedYardId?.takeIf { id -> yards.any { it.id == id } }
+                ?: yards.firstOrNull()?.id
+                ?: 0L,
+        )
+    }
+    var yardDropdownExpanded by remember { mutableStateOf(false) }
+    val selectedYardName = yards.firstOrNull { it.id == selectedYardId }?.name ?: "اختر الساحة"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("تعديل حساب ${account.username}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "الصلاحية",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SegmentedTabButton(
+                        label = "حساب ساحة",
+                        selected = selectedRole == UserRole.WORKER,
+                        onClick = { selectedRole = UserRole.WORKER },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("edit_role_worker"),
+                    )
+                    SegmentedTabButton(
+                        label = "مشرف",
+                        selected = selectedRole == UserRole.SUPERVISOR,
+                        onClick = { selectedRole = UserRole.SUPERVISOR },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("edit_role_supervisor"),
+                    )
+                }
+                OutlinedTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = { Text("اسم الحساب") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("اسم المستخدم (فريد)") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = newPassword,
+                    onValueChange = { newPassword = it },
+                    label = { Text("كلمة سر جديدة (اتركه فارغاً للإبقاء)") },
+                    placeholder = { Text("لا تُعرض كلمة السر الحالية للأمان") },
+                    singleLine = true,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            Icon(
+                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = stringResource(R.string.cd_toggle_password),
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_account_password_input"),
+                )
+                if (selectedRole == UserRole.WORKER) {
                     Box(modifier = Modifier.fillMaxWidth()) {
                         Surface(
                             modifier = Modifier
@@ -1122,179 +1800,14 @@ private fun CreateYardAccountDialog(
                         }
                     }
                 }
-
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("اسم المستخدم (فريد)") },
-                    placeholder = { Text("مثال: yard_dawra") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("account_username_input"),
-                )
-
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("كلمة السر") },
-                    placeholder = { Text("4 أحرف أو أرقام على الأقل") },
-                    singleLine = true,
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                            Icon(
-                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = stringResource(R.string.cd_toggle_password),
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("account_password_input"),
-                )
-            }
-        },
-        confirmButton = {
-            val yardValid = if (createNewYard) newYardName.trim().length >= 2 else selectedYardId > 0L
-            Button(
-                onClick = {
-                    if (createNewYard) {
-                        onCreate(newYardName, username, password, null)
-                    } else {
-                        onCreate(selectedYardName, username, password, selectedYardId)
-                    }
-                },
-                enabled = yardValid && username.trim().length >= 2 && password.length >= 4,
-                modifier = Modifier.testTag("confirm_create_account_button"),
-            ) {
-                Text(stringResource(R.string.save_action))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(R.string.cancel_action))
-            }
-        },
-    )
-}
-
-@Composable
-private fun EditYardAccountDialog(
-    account: UserEntity,
-    yards: List<YardEntity>,
-    onDismiss: () -> Unit,
-    onSave: (displayName: String, username: String, newPassword: String, yardId: Long) -> Unit,
-) {
-    var displayName by remember(account) { mutableStateOf(account.fullName) }
-    var username by remember(account) { mutableStateOf(account.username) }
-    var newPassword by remember(account) { mutableStateOf("") }
-    var passwordVisible by remember { mutableStateOf(false) }
-    var selectedYardId by remember(account, yards) {
-        mutableStateOf(
-            account.assignedYardId?.takeIf { id -> yards.any { it.id == id } }
-                ?: yards.firstOrNull()?.id
-                ?: 0L,
-        )
-    }
-    var yardDropdownExpanded by remember { mutableStateOf(false) }
-    val selectedYardName = yards.firstOrNull { it.id == selectedYardId }?.name ?: "اختر الساحة"
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("تعديل حساب ${account.username}") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text("اسم الحساب") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("اسم المستخدم (فريد)") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = newPassword,
-                    onValueChange = { newPassword = it },
-                    label = { Text("كلمة سر جديدة (اتركه فارغاً للإبقاء)") },
-                    placeholder = { Text("لا تُعرض كلمة السر الحالية للأمان") },
-                    singleLine = true,
-                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                            Icon(
-                                imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = stringResource(R.string.cd_toggle_password),
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("edit_account_password_input"),
-                )
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { yardDropdownExpanded = true },
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = selectedYardName,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.KeyboardArrowDown,
-                                contentDescription = null,
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = yardDropdownExpanded,
-                        onDismissRequest = { yardDropdownExpanded = false },
-                    ) {
-                        yards.forEach { yard ->
-                            DropdownMenuItem(
-                                text = { Text(yard.name) },
-                                onClick = {
-                                    selectedYardId = yard.id
-                                    yardDropdownExpanded = false
-                                },
-                            )
-                        }
-                    }
-                }
             }
         },
         confirmButton = {
             val passwordValid = newPassword.isEmpty() || newPassword.length >= 4
+            val yardValid = selectedRole == UserRole.SUPERVISOR || selectedYardId > 0L
             Button(
-                onClick = { onSave(displayName, username, newPassword, selectedYardId) },
-                enabled = displayName.trim().length >= 2 && username.trim().length >= 2 && passwordValid && selectedYardId > 0L,
+                onClick = { onSave(displayName, username, newPassword, selectedYardId, selectedRole) },
+                enabled = displayName.trim().length >= 2 && username.trim().length >= 2 && passwordValid && yardValid,
                 modifier = Modifier.testTag("confirm_edit_account_button"),
             ) {
                 Text(stringResource(R.string.save_action))

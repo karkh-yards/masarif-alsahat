@@ -11,6 +11,7 @@ import com.example.data.local.NotificationEntity
 import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
 import com.example.data.local.UserEntity
+import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
 import com.example.data.repository.CloudSyncState
 import com.example.data.repository.CloudSyncStatus
@@ -91,6 +92,7 @@ data class YardExpensesUiState(
     val currentScreen: AppScreen = AppScreen.HOME,
     val yards: List<YardEntity> = emptyList(),
     val managers: List<UserEntity> = emptyList(),
+    val supervisors: List<UserEntity> = emptyList(),
     val workers: List<UserEntity> = emptyList(),
     val allExpenses: List<ExpenseEntity> = emptyList(),
     val allReceivedAmounts: List<ReceivedAmountEntity> = emptyList(),
@@ -505,7 +507,8 @@ class MainViewModel(
         val (session, users, yards) = coreTriple
         val rawUser = session?.let { s -> users.firstOrNull { it.id == s.loggedInUserId } }
         val currentUser = rawUser?.takeIf { it.isActive }
-        val managers = users.filter { it.isManager }
+        val managers = users.filter { it.isGeneralManager || it.isExecutiveManager }
+        val supervisors = users.filter { it.isSupervisor }
         val workers = users.filter { !it.isManager }
 
         val effectiveScreen = if (currentUser == null) {
@@ -529,6 +532,7 @@ class MainViewModel(
             currentScreen = effectiveScreen,
             yards = yards,
             managers = managers,
+            supervisors = supervisors,
             workers = workers,
             allExpenses = dataBundle.expenses,
             allReceivedAmounts = dataBundle.receivedAmounts,
@@ -1234,12 +1238,13 @@ class MainViewModel(
         phone: String,
         newPassword: String,
         yardId: Long,
+        newRole: UserRole = UserRole.WORKER,
     ) {
         val actor = uiState.value.currentUser ?: return
         viewModelScope.launch {
-            when (val result = repository.updateWorker(actor, worker, fullName, phone, newPassword, yardId)) {
+            when (val result = repository.updateWorker(actor, worker, fullName, phone, newPassword, yardId, newRole)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث حساب الساحة بنجاح"))
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث الحساب بنجاح"))
                 }
 
                 is RepoResult.Error -> {
@@ -1249,24 +1254,26 @@ class MainViewModel(
         }
     }
 
-    fun toggleWorkerActive(worker: UserEntity) {
+    fun setUserActive(targetUser: UserEntity, isActive: Boolean) {
         val actor = uiState.value.currentUser ?: return
-        val newActive = !worker.isActive
         viewModelScope.launch {
-            when (val result = repository.setWorkerActive(actor, worker, newActive)) {
+            when (val result = repository.setUserActive(actor, targetUser, isActive)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(
-                        UiEvent.ShowMessage(
-                            if (newActive) "تم إعادة تفعيل حساب ${worker.username}" else "تم إيقاف حساب ${worker.username}",
-                        ),
-                    )
+                    _events.tryEmit(UiEvent.ShowMessage(if (isActive) "تم إعادة تفعيل الحساب بنجاح" else "تم إيقاف الحساب بنجاح"))
                 }
-
                 is RepoResult.Error -> {
                     _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
                 }
             }
         }
+    }
+
+    fun toggleUserActive(targetUser: UserEntity) {
+        setUserActive(targetUser, !targetUser.isActive)
+    }
+
+    fun toggleWorkerActive(user: UserEntity) {
+        setUserActive(user, !user.isActive)
     }
 
     fun updateManagerPassword(targetManager: UserEntity, newPassword: String) {
@@ -1284,18 +1291,56 @@ class MainViewModel(
         }
     }
 
-    fun deleteWorker(worker: UserEntity) {
+    fun addSupervisor(fullName: String, username: String, password: String) {
         val actor = uiState.value.currentUser ?: return
         viewModelScope.launch {
-            when (val result = repository.deleteWorker(actor, worker)) {
+            when (val result = repository.addSupervisor(actor, fullName, username, password)) {
                 is RepoResult.Success -> {
-                    _events.tryEmit(UiEvent.ShowMessage("تم حذف حساب ${worker.username}"))
+                    _events.tryEmit(UiEvent.ShowMessage("تم إضافة حساب المشرف بنجاح"))
                 }
-
                 is RepoResult.Error -> {
                     _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
                 }
             }
         }
+    }
+
+    fun updateSupervisor(
+        supervisor: UserEntity,
+        fullName: String,
+        username: String,
+        password: String,
+        newRole: UserRole = UserRole.SUPERVISOR,
+        newYardId: Long? = null,
+    ) {
+        val actor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            when (val result = repository.updateSupervisor(actor, supervisor, fullName, username, password, newRole, newYardId)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم تحديث بيانات الحساب بنجاح"))
+                }
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun deleteUser(targetUser: UserEntity) {
+        val actor = uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            when (val result = repository.deleteUser(actor, targetUser)) {
+                is RepoResult.Success -> {
+                    _events.tryEmit(UiEvent.ShowMessage("تم حذف الحساب بنجاح"))
+                }
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun deleteWorker(worker: UserEntity) {
+        deleteUser(worker)
     }
 }

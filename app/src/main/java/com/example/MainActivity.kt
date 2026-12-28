@@ -407,11 +407,16 @@ private fun YardExpensesApp(
                         onDeleteYard = viewModel::deleteYard,
                         onCreateYardAccount = viewModel::createYardAccount,
                         onAddWorker = viewModel::addWorker,
-                        onUpdateWorker = viewModel::updateWorker,
+                        onUpdateWorker = { w, f, p, np, y -> viewModel.updateWorker(w, f, p, np, y) },
                         onToggleWorkerActive = viewModel::toggleWorkerActive,
                         onDeleteWorker = viewModel::deleteWorker,
                         onUpdateManagerPassword = viewModel::updateManagerPassword,
                         onUpdateYardEmployeeName = viewModel::updateYardEmployeeName,
+                        onAddSupervisor = viewModel::addSupervisor,
+                        onUpdateSupervisor = viewModel::updateSupervisor,
+                        onToggleUserActive = viewModel::toggleUserActive,
+                        onDeleteUser = viewModel::deleteUser,
+                        onUpdateAccountRole = viewModel::updateWorker,
                     )
                 }
             }

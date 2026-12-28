@@ -46,6 +46,9 @@ interface UserDao {
     @Query("SELECT * FROM users WHERE role = 'WORKER' ORDER BY id ASC")
     fun observeWorkers(): Flow<List<UserEntity>>
 
+    @Query("SELECT * FROM users WHERE role = 'SUPERVISOR' ORDER BY id ASC")
+    fun observeSupervisors(): Flow<List<UserEntity>>
+
     @Query("SELECT * FROM users WHERE id = :id LIMIT 1")
     suspend fun getUserById(id: Long): UserEntity?
 
@@ -58,13 +61,20 @@ interface UserDao {
     @Query(
         "SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:identifier)) " +
             "OR LOWER(TRIM(phone)) = LOWER(TRIM(:identifier)) " +
-            "OR (role IN ('MANAGER', 'EXECUTIVE_MANAGER') AND LOWER(TRIM(fullName)) = LOWER(TRIM(:identifier))) " +
+            "OR (TRIM(email) != '' AND LOWER(TRIM(email)) = LOWER(TRIM(:identifier))) " +
+            "OR (role IN ('MANAGER', 'EXECUTIVE_MANAGER', 'SUPERVISOR') AND LOWER(TRIM(fullName)) = LOWER(TRIM(:identifier))) " +
             "LIMIT 1",
     )
     suspend fun findByLoginIdentifier(identifier: String): UserEntity?
 
     @Query("SELECT * FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM(:username)) LIMIT 1")
     suspend fun findByUsernameIgnoreCase(username: String): UserEntity?
+
+    @Query("SELECT * FROM users WHERE TRIM(email) != '' AND LOWER(TRIM(email)) = LOWER(TRIM(:email)) LIMIT 1")
+    suspend fun findByEmailIgnoreCase(email: String): UserEntity?
+
+    @Query("SELECT * FROM users WHERE TRIM(phone) != '' AND LOWER(TRIM(phone)) = LOWER(TRIM(:phone)) LIMIT 1")
+    suspend fun findByPhoneIgnoreCase(phone: String): UserEntity?
 
     @Query("SELECT * FROM users WHERE role = :role ORDER BY id ASC LIMIT 1")
     suspend fun getFirstByRole(role: String): UserEntity?

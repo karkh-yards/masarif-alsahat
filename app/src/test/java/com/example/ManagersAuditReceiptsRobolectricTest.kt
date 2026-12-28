@@ -15,9 +15,12 @@ import com.example.data.local.DateFilter
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
 import com.example.data.local.PasswordHasher
+import com.example.data.local.ReceivedSource
 import com.example.data.local.UserEntity
 import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
+import com.example.data.repository.RepoResult
+import com.example.data.repository.YardExpenseRepository
 import com.example.ui.ExpenseFilterState
 import com.example.ui.YardExpensesUiState
 import com.example.ui.components.AuditStatusChip
@@ -308,5 +311,60 @@ class ManagersAuditReceiptsRobolectricTest {
         composeRule.onNodeWithText("مجموع وصولات").assertIsDisplayed()
         composeRule.onNodeWithTag("category_receipts").performClick()
         assertEquals(ExpenseCategory.RECEIPTS, selected)
+    }
+
+    @Test
+    fun `supervisor has full executive manager permissions and displays مشرف label`() = runBlocking {
+        val repo = YardExpenseRepository(database = db, firestore = null, auth = null, requireCloudSync = false)
+        repo.ensureSeeded()
+
+        val loginAdmin = repo.loginWithCredentials("غسان", "1234")
+        assertTrue(loginAdmin is RepoResult.Success)
+        val admin = (loginAdmin as RepoResult.Success).value
+
+        // Add supervisor
+        val addRes = repo.addSupervisor(admin, "علي", "ali_sup", "4321")
+        assertTrue(addRes is RepoResult.Success)
+
+        // Login as supervisor using username
+        val loginSup = repo.loginWithCredentials("ali_sup", "4321")
+        assertTrue(loginSup is RepoResult.Success)
+        val sup = (loginSup as RepoResult.Success).value
+
+        assertTrue(sup.isManager)
+        assertTrue(sup.isSupervisor)
+        assertFalse(sup.isExecutiveManager)
+        assertFalse(sup.isGeneralManager)
+        assertEquals("مشرف", sup.roleArabicLabel)
+        assertEquals("علي (مشرف)", sup.displayNameWithRole)
+
+        // Supervisor can record expense and received amount and audit/delete received amount
+        val yards = db.yardDao().getAllYards()
+        val firstYard = yards.first()
+        val expIdRes = repo.recordExpense(sup, firstYard.id, ExpenseCategory.FOOD, 25_000L, "اختبار مشرف")
+        assertTrue(expIdRes is RepoResult.Success)
+        val exp = db.expenseDao().getExpenseById((expIdRes as RepoResult.Success).value)!!
+        assertEquals("علي (مشرف)", exp.userNameSnapshot)
+
+        val auditRes = repo.setExpenseAudit(sup, exp.id, true)
+        assertTrue(auditRes is RepoResult.Success)
+        val auditedExp = db.expenseDao().getExpenseById(exp.id)!!
+        assertTrue(auditedExp.isAudited)
+        assertEquals("علي (مشرف)", auditedExp.auditedByName)
+
+        val recRes = repo.recordReceivedAmount(sup, firstYard.id, ReceivedSource.EXCHANGE, 100_000L, "وارد")
+        assertTrue(recRes is RepoResult.Success)
+        val rec = db.receivedAmountDao().getReceivedAmountById((recRes as RepoResult.Success).value)!!
+        val delRecRes = repo.deleteReceivedAmount(sup, rec)
+        assertTrue(delRecRes is RepoResult.Success)
+
+        // Supervisor can promote an existing worker to supervisor via updateWorker
+        val worker = db.userDao().findByLoginIdentifier("intl")!!
+        val promoteRes = repo.updateWorker(sup, worker, worker.fullName, worker.username, "", worker.assignedYardId ?: firstYard.id, UserRole.SUPERVISOR)
+        assertTrue(promoteRes is RepoResult.Success)
+        val promoted = db.userDao().getUserById(worker.id)!!
+        assertTrue(promoted.isSupervisor)
+        assertEquals("مشرف", promoted.roleArabicLabel)
+        assertNull(promoted.assignedYardId)
     }
 }

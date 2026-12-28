@@ -7,6 +7,7 @@ import androidx.room.PrimaryKey
 enum class UserRole {
     MANAGER,
     EXECUTIVE_MANAGER,
+    SUPERVISOR,
     WORKER,
 }
 
@@ -73,6 +74,7 @@ data class UserEntity(
     val fullName: String,
     val username: String,
     val phone: String,
+    val email: String = "",
     val passwordHash: String,
     val passwordSalt: String,
     val role: String,
@@ -86,8 +88,14 @@ data class UserEntity(
     val isExecutiveManager: Boolean
         get() = role == UserRole.EXECUTIVE_MANAGER.name
 
-    val isManager: Boolean
+    val isSupervisor: Boolean
+        get() = role == UserRole.SUPERVISOR.name
+
+    val isAdminManager: Boolean
         get() = isGeneralManager || isExecutiveManager
+
+    val isManager: Boolean
+        get() = isGeneralManager || isExecutiveManager || isSupervisor
 
     val needsPasswordSetup: Boolean
         get() = passwordHash.isBlank() || passwordSalt.isBlank()
@@ -96,6 +104,7 @@ data class UserEntity(
         get() = when {
             isGeneralManager -> "مدير عام"
             isExecutiveManager -> "مدير تنفيذي"
+            isSupervisor -> "مشرف"
             else -> "حساب ساحة"
         }
 

@@ -205,7 +205,7 @@ object PushNotificationHelper {
 
         if (currentUser == null || !currentUser.isManager) {
             // Ensure yard accounts NEVER remain registered to receive manager push notifications
-            for (role in listOf("MANAGER", "EXECUTIVE_MANAGER")) {
+            for (role in listOf("MANAGER", "EXECUTIVE_MANAGER", "SUPERVISOR")) {
                 val docId = tokenDocId(token, role)
                 runCatching {
                     fs.collection("manager_fcm_tokens").document(docId).delete().await()

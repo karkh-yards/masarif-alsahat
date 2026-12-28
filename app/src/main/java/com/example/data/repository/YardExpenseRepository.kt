@@ -1762,15 +1762,17 @@ class YardExpenseRepository(
         newUsernameRaw: String,
         newPasswordRaw: String,
         newYardId: Long,
+        newRole: UserRole = UserRole.WORKER,
     ): RepoResult<Unit> {
         val activeActor = requireActiveActor(actor)
             ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
         if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
-        if (worker.isManager) {
+        if (worker.isGeneralManager || worker.isExecutiveManager) {
             return RepoResult.Error("لا يمكن تعديل صلاحيات المدير من هنا")
         }
+        val safeRole = if (newRole == UserRole.SUPERVISOR) UserRole.SUPERVISOR else UserRole.WORKER
         val fullName = newFullNameRaw.trim().take(100)
         val username = FormatUtils.convertArabicDigitsToLatin(newUsernameRaw.trim()).take(100)
         val password = FormatUtils.convertArabicDigitsToLatin(newPasswordRaw)
@@ -1780,13 +1782,21 @@ class YardExpenseRepository(
         if (username.length < 2) {
             return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح")
         }
+        if (safeRole == UserRole.WORKER) {
+            val yard = yardDao.getYardById(newYardId)
+                ?: _yardsFlow.value.firstOrNull { it.id == newYardId }
+                ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+            if (yard.id <= 0L) {
+                return RepoResult.Error("الساحة المختارة غير موجودة")
+            }
+        }
         val existingByUsername = userDao.findByUsernameIgnoreCase(username)
         if (existingByUsername != null && existingByUsername.id != worker.id) {
-            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لحساب آخر")
         }
         val existingByPhone = userDao.findByUsernameOrPhone(username)
         if (existingByPhone != null && existingByPhone.id != worker.id) {
-            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لساحة أخرى")
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً لحساب آخر")
         }
         val hashed = if (password.isNotEmpty()) {
             if (password.length < 4) {
@@ -1800,7 +1810,8 @@ class YardExpenseRepository(
             fullName = fullName,
             username = username,
             phone = username,
-            assignedYardId = newYardId,
+            role = safeRole.name,
+            assignedYardId = if (safeRole == UserRole.SUPERVISOR) null else newYardId,
             passwordHash = hashed?.hash ?: worker.passwordHash,
             passwordSalt = hashed?.salt ?: worker.passwordSalt,
         )
@@ -1809,23 +1820,7 @@ class YardExpenseRepository(
         return RepoResult.Success(Unit)
     }
 
-    suspend fun setWorkerActive(
-        actor: UserEntity,
-        worker: UserEntity,
-        isActive: Boolean,
-    ): RepoResult<Unit> {
-        val activeActor = requireActiveActor(actor)
-            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
-        if (!activeActor.isManager) {
-            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
-        }
-        if (worker.isManager) {
-            return RepoResult.Error("لا يمكن إيقاف حساب المدير")
-        }
-        userDao.setUserActive(worker.id, isActive)
-        syncAccountToFirestore(worker.copy(isActive = isActive), isCreate = false)
-        return RepoResult.Success(Unit)
-    }
+
 
     suspend fun updateManagerPassword(
         actor: UserEntity,
@@ -1838,7 +1833,7 @@ class YardExpenseRepository(
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
         if (!targetManager.isManager) {
-            return RepoResult.Error("هذا الحساب ليس حساب مدير")
+            return RepoResult.Error("هذا الحساب ليس حساب مدير أو مشرف")
         }
         val password = FormatUtils.convertArabicDigitsToLatin(newPasswordRaw)
         if (password.length < 4) {
@@ -1854,27 +1849,174 @@ class YardExpenseRepository(
         return RepoResult.Success(Unit)
     }
 
-    suspend fun deleteWorker(actor: UserEntity, worker: UserEntity): RepoResult<Unit> {
+    suspend fun addSupervisor(
+        actor: UserEntity,
+        fullNameRaw: String,
+        usernameOrPhoneRaw: String,
+        passwordRaw: String,
+    ): RepoResult<Long> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدراء والمشرفين فقط")
+        }
+        val fullName = fullNameRaw.trim().take(100)
+        val username = FormatUtils.convertArabicDigitsToLatin(usernameOrPhoneRaw.trim()).take(100)
+        val password = FormatUtils.convertArabicDigitsToLatin(passwordRaw)
+        if (fullName.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم المشرف")
+        }
+        if (username.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح")
+        }
+        if (password.length < 4) {
+            return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
+        }
+        if (userDao.findByUsernameIgnoreCase(username) != null ||
+            userDao.findByUsernameOrPhone(username) != null
+        ) {
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً")
+        }
+
+        val hashed = PasswordHasher.hashPassword(password)
+        val newEntity = UserEntity(
+            fullName = fullName,
+            username = username,
+            phone = username,
+            passwordHash = hashed.hash,
+            passwordSalt = hashed.salt,
+            role = UserRole.SUPERVISOR.name,
+            assignedYardId = null,
+            isActive = true,
+        )
+        val newId = userDao.insertUser(newEntity)
+        syncAccountToFirestore(newEntity.copy(id = newId), isCreate = true)
+        return RepoResult.Success(newId)
+    }
+
+    suspend fun updateSupervisor(
+        actor: UserEntity,
+        supervisor: UserEntity,
+        newFullNameRaw: String,
+        newUsernameRaw: String,
+        newPasswordRaw: String,
+        newRole: UserRole = UserRole.SUPERVISOR,
+        newYardId: Long? = null,
+    ): RepoResult<Unit> {
         val activeActor = requireActiveActor(actor)
             ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
         if (!activeActor.isManager) {
             return RepoResult.Error("هذه العملية متاحة للمدير فقط")
         }
-        if (worker.isManager) {
+        if (supervisor.isGeneralManager || supervisor.isExecutiveManager) {
+            return RepoResult.Error("لا يمكن تعديل حساب المدير من هنا")
+        }
+        val safeRole = if (newRole == UserRole.WORKER) UserRole.WORKER else UserRole.SUPERVISOR
+        val fullName = newFullNameRaw.trim().take(100)
+        val username = FormatUtils.convertArabicDigitsToLatin(newUsernameRaw.trim()).take(100)
+        val password = FormatUtils.convertArabicDigitsToLatin(newPasswordRaw)
+        if (fullName.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم الحساب")
+        }
+        if (username.length < 2) {
+            return RepoResult.Error("يرجى إدخال اسم مستخدم صحيح")
+        }
+        val resolvedYardId = if (safeRole == UserRole.WORKER) {
+            val targetId = newYardId ?: supervisor.assignedYardId ?: 0L
+            val yard = yardDao.getYardById(targetId)
+                ?: _yardsFlow.value.firstOrNull { it.id == targetId }
+                ?: return RepoResult.Error("الساحة المختارة غير موجودة")
+            yard.id
+        } else {
+            null
+        }
+        val existingByUsername = userDao.findByUsernameIgnoreCase(username)
+        if (existingByUsername != null && existingByUsername.id != supervisor.id) {
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً")
+        }
+        val existingByPhone = userDao.findByUsernameOrPhone(username)
+        if (existingByPhone != null && existingByPhone.id != supervisor.id) {
+            return RepoResult.Error("اسم المستخدم مستخدم مسبقاً")
+        }
+        val hashed = if (password.isNotEmpty()) {
+            if (password.length < 4) {
+                return RepoResult.Error("كلمة السر يجب أن تكون 4 أحرف أو أرقام على الأقل")
+            }
+            PasswordHasher.hashPassword(password)
+        } else {
+            null
+        }
+        val updated = supervisor.copy(
+            fullName = fullName,
+            username = username,
+            phone = username,
+            role = safeRole.name,
+            assignedYardId = resolvedYardId,
+            passwordHash = hashed?.hash ?: supervisor.passwordHash,
+            passwordSalt = hashed?.salt ?: supervisor.passwordSalt,
+        )
+        userDao.updateUser(updated)
+        syncAccountToFirestore(updated, isCreate = false)
+        return RepoResult.Success(Unit)
+    }
+
+    suspend fun setUserActive(
+        actor: UserEntity,
+        targetUser: UserEntity,
+        isActive: Boolean,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
+        }
+        if (targetUser.isGeneralManager || targetUser.isExecutiveManager) {
+            return RepoResult.Error("لا يمكن إيقاف حساب المدير")
+        }
+        if (!isActive && targetUser.id == activeActor.id) {
+            return RepoResult.Error("لا يمكن إيقاف الحساب المسجل دخوله حالياً")
+        }
+        userDao.setUserActive(targetUser.id, isActive)
+        syncAccountToFirestore(targetUser.copy(isActive = isActive), isCreate = false)
+        return RepoResult.Success(Unit)
+    }
+
+    suspend fun setWorkerActive(
+        actor: UserEntity,
+        worker: UserEntity,
+        isActive: Boolean,
+    ): RepoResult<Unit> {
+        return setUserActive(actor, worker, isActive)
+    }
+
+    suspend fun deleteUser(actor: UserEntity, targetUser: UserEntity): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error("هذه العملية متاحة للمدير فقط")
+        }
+        if (targetUser.isGeneralManager || targetUser.isExecutiveManager) {
             return RepoResult.Error("لا يمكن حذف حساب المدير")
         }
-        userDao.deleteUser(worker)
+        if (targetUser.id == activeActor.id) {
+            return RepoResult.Error("لا يمكن حذف الحساب المسجل دخوله حالياً")
+        }
+        userDao.deleteUser(targetUser)
         val fs = firestore
         if (fs != null && FirebaseService.isBootstrappedManager(auth?.currentUser)) {
             try {
-                fs.collection("yard_accounts").document("acct_${worker.id}").delete().await()
+                fs.collection("yard_accounts").document("acct_${targetUser.id}").delete().await()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                FirebaseService.handleFirestoreError(e, OperationType.DELETE, "yard_accounts/acct_${worker.id}")
+                FirebaseService.handleFirestoreError(e, OperationType.DELETE, "yard_accounts/acct_${targetUser.id}")
             }
         }
         return RepoResult.Success(Unit)
+    }
+
+    suspend fun deleteWorker(actor: UserEntity, worker: UserEntity): RepoResult<Unit> {
+        return deleteUser(actor, worker)
     }
 
     suspend fun updateYardEmployeeName(
@@ -2018,7 +2160,13 @@ class YardExpenseRepository(
                 val updates = buildMap<String, Any> {
                     put("username", account.username.take(100))
                     put("displayName", account.fullName.take(100))
-                    account.assignedYardId?.let { put("assignedYardId", it) }
+                    put("role", account.role)
+                    val yId = account.assignedYardId
+                    if (yId != null) {
+                        put("assignedYardId", yId)
+                    } else {
+                        put("assignedYardId", FieldValue.delete())
+                    }
                     put("phone", account.phone.take(30))
                     put("passwordHash", account.passwordHash)
                     put("passwordSalt", account.passwordSalt)

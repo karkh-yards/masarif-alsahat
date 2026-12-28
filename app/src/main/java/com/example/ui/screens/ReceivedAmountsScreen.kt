@@ -71,6 +71,7 @@ import com.example.data.local.AuditFilter
 import com.example.data.local.DateFilter
 import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
+import com.example.data.local.SyncStatus
 import com.example.data.local.YardEntity
 import com.example.ui.YardExpensesUiState
 import com.example.ui.components.ActionPillButton
@@ -88,6 +89,8 @@ import com.example.ui.theme.ManagerSourceBg
 import com.example.ui.theme.ManagerSourceText
 import com.example.ui.theme.OtherSourceBg
 import com.example.ui.theme.OtherSourceText
+import com.example.ui.theme.PendingAuditBg
+import com.example.ui.theme.PendingAuditText
 import com.example.util.ExpensePdfExporter
 import com.example.util.FormatUtils
 import com.example.util.ReceivedPdfReportRequest
@@ -746,6 +749,15 @@ private fun ReceivedAmountCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (item.syncStatus == SyncStatus.PENDING_UPLOAD.name || item.syncStatus == SyncStatus.LOCAL_ONLY.name) {
+                        val isPending = item.syncStatus == SyncStatus.PENDING_UPLOAD.name
+                        Spacer(modifier = Modifier.height(4.dp))
+                        PillBadge(
+                            text = if (isPending) "بانتظار الرفع" else "محلي فقط",
+                            containerColor = if (isPending) PendingAuditBg else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = if (isPending) PendingAuditText else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (item.note.isNotBlank()) {
                         Spacer(modifier = Modifier.height(5.dp))
                         Text(

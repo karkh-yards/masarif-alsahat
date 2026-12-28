@@ -65,6 +65,7 @@ import com.example.ui.screens.UnifiedYardExpensesScreen
 import com.example.ui.screens.YardLoginScreen
 import com.example.ui.theme.YardExpensesTheme
 import com.example.util.FormatUtils
+import com.example.util.NetworkMonitor
 import com.example.util.NotificationAlertPlayer
 import com.example.util.PushNotificationHelper
 import kotlinx.coroutines.Dispatchers
@@ -170,14 +171,26 @@ private fun YardExpensesApp(
         notificationsEnabled = PushNotificationHelper.areNotificationsEnabled(context) && granted
     }
 
-    DisposableEffect(lifecycleOwner, context) {
+    val networkMonitor = remember(context) { NetworkMonitor(context.applicationContext) }
+    val isOnline by networkMonitor.isOnline.collectAsStateWithLifecycle()
+
+    LaunchedEffect(isOnline) {
+        viewModel.setNetworkAvailable(isOnline)
+    }
+
+    DisposableEffect(lifecycleOwner, context, networkMonitor) {
+        networkMonitor.start()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 notificationsEnabled = PushNotificationHelper.areNotificationsEnabled(context)
+                viewModel.setNetworkAvailable(networkMonitor.checkCurrentConnectivity())
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            networkMonitor.stop()
+        }
     }
 
     val requestOrOpenNotifications: () -> Unit = {
@@ -418,6 +431,8 @@ private fun YardExpensesApp(
                         onToggleUserActive = viewModel::toggleUserActive,
                         onDeleteUser = viewModel::deleteUser,
                         onUpdateAccountRole = viewModel::updateWorker,
+                        onToggleInternetSync = viewModel::toggleInternetSync,
+                        onSyncPendingNow = viewModel::syncPendingNow,
                     )
                 }
             }

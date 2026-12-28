@@ -27,12 +27,17 @@ import androidx.compose.material.icons.rounded.AddBusiness
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warehouse
@@ -45,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,6 +79,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.EmployeeChangeLogEntity
+import com.example.data.local.SyncActivityLogEntity
 import com.example.data.local.UserEntity
 import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
@@ -108,6 +115,8 @@ fun ManageScreen(
     onToggleUserActive: (UserEntity) -> Unit = {},
     onDeleteUser: (UserEntity) -> Unit = {},
     onUpdateAccountRole: ((worker: UserEntity, fullName: String, phone: String, newPassword: String, yardId: Long, newRole: UserRole) -> Unit)? = null,
+    onToggleInternetSync: (Boolean) -> Unit = {},
+    onSyncPendingNow: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -186,6 +195,18 @@ fun ManageScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (selectedTab == 0) {
+                    if (user.isManager) {
+                        item {
+                            InternetSyncControlCard(
+                                isSyncEnabled = uiState.isInternetSyncEnabled,
+                                isNetworkAvailable = uiState.isNetworkAvailable,
+                                isSyncingPending = uiState.isSyncingPending,
+                                pendingUploadCount = uiState.pendingUploadCount,
+                                onToggleSync = onToggleInternetSync,
+                                onSyncNow = onSyncPendingNow,
+                            )
+                        }
+                    }
                     item {
                         DashedAddButton(
                             text = stringResource(R.string.add_new_yard),
@@ -228,6 +249,14 @@ fun ManageScreen(
                         EmployeeChangeLogsSectionCard(
                             logs = uiState.employeeChangeLogs,
                         )
+                    }
+                    if (user.isManager) {
+                        item {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            SyncActivityLogsSectionCard(
+                                logs = uiState.syncActivityLogs,
+                            )
+                        }
                     }
                 } else {
                     if (uiState.managers.isNotEmpty()) {
@@ -1254,6 +1283,211 @@ private fun EmployeeChangeLogsSectionCard(
         }
     }
 }
+
+@Composable
+private fun InternetSyncControlCard(
+    isSyncEnabled: Boolean,
+    isNetworkAvailable: Boolean,
+    isSyncingPending: Boolean,
+    pendingUploadCount: Int,
+    onToggleSync: (Boolean) -> Unit,
+    onSyncNow: () -> Unit,
+) {
+    val statusBadgeText = when {
+        !isSyncEnabled -> "موقوفة (محلي فقط)"
+        !isNetworkAvailable -> "بانتظار الشبكة"
+        isSyncingPending -> "جارٍ الرفع..."
+        pendingUploadCount > 0 -> "بانتظار الرفع ($pendingUploadCount)"
+        else -> "مفعّلة ومرتبطة"
+    }
+    val badgeBg = when {
+        !isSyncEnabled -> MaterialTheme.colorScheme.surfaceContainerHighest
+        !isNetworkAvailable || pendingUploadCount > 0 -> PendingAuditBg
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val badgeFg = when {
+        !isSyncEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        !isNetworkAvailable || pendingUploadCount > 0 -> PendingAuditText
+        else -> MaterialTheme.colorScheme.onPrimaryContainer
+    }
+    val statusIcon = when {
+        !isSyncEnabled -> Icons.Rounded.CloudOff
+        !isNetworkAvailable || pendingUploadCount > 0 -> Icons.Rounded.CloudUpload
+        else -> Icons.Rounded.CloudDone
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("internet_sync_control_card"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.2.dp,
+            if (isSyncEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(badgeBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = statusIcon,
+                            contentDescription = null,
+                            tint = badgeFg,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "المزامنة بالإنترنت",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        PillBadge(
+                            text = statusBadgeText,
+                            containerColor = badgeBg,
+                            contentColor = badgeFg,
+                        )
+                    }
+                }
+
+                Switch(
+                    checked = isSyncEnabled,
+                    onCheckedChange = onToggleSync,
+                    modifier = Modifier.testTag("internet_sync_switch"),
+                )
+            }
+
+            Text(
+                text = if (isSyncEnabled) {
+                    "تُرفع البيانات وتُستلم تلقائياً عند توفر الإنترنت. إذا انقطع النت يستمر العمل وتُحفظ السجلات بحالة «بانتظار الرفع» ثم تُرفع وحدها بدون تكرار."
+                } else {
+                    "المزامنة مطفأة حالياً: يعمل البرنامج بدون إنترنت وتُحفظ البيانات بالموبايل فقط دون رفعها ودون حذف أي بيانات سابقة."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            if (isSyncEnabled && isNetworkAvailable && pendingUploadCount > 0) {
+                ActionPillButton(
+                    text = if (isSyncingPending) "جارٍ رفع السجلات..." else "مزامنة السجلات المعلقة الآن ($pendingUploadCount)",
+                    icon = Icons.Rounded.Sync,
+                    onClick = onSyncNow,
+                    containerColor = PendingAuditBg,
+                    contentColor = PendingAuditText,
+                    modifier = Modifier.testTag("sync_pending_now_button"),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncActivityLogsSectionCard(
+    logs: List<SyncActivityLogEntity>,
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sync_activity_logs_section"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "سجل نشاط المزامنة (${logs.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            if (logs.isEmpty()) {
+                Text(
+                    text = "لا توجد تغييرات مسجلة على المزامنة بعد. عند تشغيل أو إيقاف المزامنة سيظهر هنا اسم المدير أو المشرف والتاريخ والوقت ونوع الإجراء.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                logs.forEach { log ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_activity_log_item_${log.id}"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PillBadge(
+                                    text = if (log.enabled) "تشغيل المزامنة" else "إيقاف المزامنة",
+                                    containerColor = if (log.enabled) MaterialTheme.colorScheme.primaryContainer else PendingAuditBg,
+                                    contentColor = if (log.enabled) MaterialTheme.colorScheme.onPrimaryContainer else PendingAuditText,
+                                )
+                                Text(
+                                    text = "${FormatUtils.formatShortDate(log.createdAt)} • ${FormatUtils.formatExpenseTimestamp(log.createdAt)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = "بواسطة: ${log.changedByName}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 @Composable
 private fun EditYardEmployeeDialog(

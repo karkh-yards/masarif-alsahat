@@ -141,32 +141,37 @@ class CloudSyncVisibilityAndAlertsRobolectricTest {
     }
 
     @Test
-    fun `strict cloud mode refuses silent local writes when cloud auth is disconnected`() = runBlocking {
+    fun `cloud mode queues expense locally as pending upload when cloud auth is disconnected`() = runBlocking {
         val strictRepo = YardExpenseRepository(
             database = db,
             firestore = null,
             auth = null,
             requireCloudSync = true,
         )
-        strictRepo.ensureSeeded(null)
-        val ghassan = (strictRepo.loginWithCredentials("غسان", YardExpenseRepository.DEFAULT_INITIAL_PASSWORD, null) as RepoResult.Success).value
-        val industrialYard = db.yardDao().getYardByName("ساحة الصناعي")!!
+        try {
+            strictRepo.ensureSeeded(null)
+            val ghassan = (strictRepo.loginWithCredentials("غسان", YardExpenseRepository.DEFAULT_INITIAL_PASSWORD, null) as RepoResult.Success).value
+            val industrialYard = db.yardDao().getYardByName("ساحة الصناعي")!!
 
-        // Cloud status must honestly report DISCONNECTED
-        assertEquals(CloudSyncStatus.DISCONNECTED, strictRepo.cloudSyncStateFlow.value.status)
+            // Cloud status honestly reports DISCONNECTED when cloud auth is unavailable
+            assertEquals(CloudSyncStatus.DISCONNECTED, strictRepo.cloudSyncStateFlow.value.status)
 
-        // Attempting to save an expense without cloud connection MUST return Error, NOT silently save locally
-        val result = strictRepo.recordExpense(
-            actor = ghassan,
-            selectedYardId = industrialYard.id,
-            category = ExpenseCategory.FOOD,
-            amountIqd = 25_000L,
-            noteRaw = "غداء",
-        )
-        assertTrue(result is RepoResult.Error)
-        assertEquals(YardExpenseRepository.CLOUD_REQUIRED_MESSAGE, (result as RepoResult.Error).message)
-        assertEquals(0, db.expenseDao().countExpensesForYard(industrialYard.id))
-        assertTrue(strictRepo.expensesFlow.first().isEmpty())
+            // With Internet Sync ON, recording without cloud connection queues locally as PENDING_UPLOAD
+            val result = strictRepo.recordExpense(
+                actor = ghassan,
+                selectedYardId = industrialYard.id,
+                category = ExpenseCategory.FOOD,
+                amountIqd = 25_000L,
+                noteRaw = "غداء",
+            )
+            assertTrue(result is RepoResult.Success)
+            val pending = db.expenseDao().getExpensesBySyncStatus(com.example.data.local.SyncStatus.PENDING_UPLOAD.name)
+            assertEquals(1, pending.size)
+            assertTrue(pending[0].syncId.isNotBlank())
+            assertEquals(1, strictRepo.pendingUploadCountFlow.value)
+        } finally {
+            strictRepo.stopListening()
+        }
     }
 
     @Test

@@ -49,6 +49,18 @@ enum class AuditFilter(val arabicLabel: String) {
     PENDING("غير المدقق فقط"),
 }
 
+enum class SyncStatus(val arabicLabel: String) {
+    SYNCED("مرفوع"),
+    PENDING_UPLOAD("بانتظار الرفع"),
+    LOCAL_ONLY("محلي فقط");
+
+    companion object {
+        fun fromKey(key: String): SyncStatus {
+            return entries.firstOrNull { it.name == key } ?: SYNCED
+        }
+    }
+}
+
 @Entity(
     tableName = "yards",
     indices = [Index(value = ["name"], unique = true)],
@@ -135,6 +147,8 @@ data class ExpenseEntity(
     val auditedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val syncId: String = "",
+    val syncStatus: String = SyncStatus.SYNCED.name,
 )
 
 @Entity(
@@ -160,6 +174,8 @@ data class ReceivedAmountEntity(
     val auditedByName: String? = null,
     val auditedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis(),
+    val syncId: String = "",
+    val syncStatus: String = SyncStatus.SYNCED.name,
 ) {
     val effectiveSourceLabel: String
         get() {
@@ -215,3 +231,27 @@ data class SessionEntity(
     val loggedInUserId: Long,
     val loginTimestamp: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "sync_settings")
+data class SyncSettingsEntity(
+    @PrimaryKey val id: Int = 1,
+    val isInternetSyncEnabled: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val updatedByName: String = "",
+)
+
+@Entity(
+    tableName = "sync_activity_logs",
+    indices = [
+        Index(value = ["createdAt"]),
+    ],
+)
+data class SyncActivityLogEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val enabled: Boolean,
+    val actionLabel: String,
+    val changedByName: String,
+    val changedByRole: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+)
+

@@ -10,6 +10,7 @@ import com.example.data.local.ExpenseEntity
 import com.example.data.local.NotificationEntity
 import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
+import com.example.data.local.SyncActivityLogEntity
 import com.example.data.local.UserEntity
 import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
@@ -114,6 +115,11 @@ data class YardExpensesUiState(
     val activeTableCategory: ExpenseCategory = ExpenseCategory.FOOD,
     val categoryTableFilters: CategoryTableFilterState = CategoryTableFilterState(),
     val cloudSyncState: CloudSyncState = CloudSyncState(),
+    val isInternetSyncEnabled: Boolean = true,
+    val isNetworkAvailable: Boolean = true,
+    val isSyncingPending: Boolean = false,
+    val pendingUploadCount: Int = 0,
+    val syncActivityLogs: List<SyncActivityLogEntity> = emptyList(),
 ) {
     val isManager: Boolean get() = currentUser?.isManager == true
     val isCloudConnected: Boolean
@@ -477,6 +483,14 @@ private data class DataBundle(
     val employeeChangeLogs: List<EmployeeChangeLogEntity>,
 )
 
+private data class SyncControlBundle(
+    val isInternetSyncEnabled: Boolean,
+    val isNetworkAvailable: Boolean,
+    val isSyncingPending: Boolean,
+    val pendingUploadCount: Int,
+    val syncActivityLogs: List<SyncActivityLogEntity>,
+)
+
 class MainViewModel(
     private val repository: YardExpenseRepository,
 ) : ViewModel() {
@@ -488,6 +502,16 @@ class MainViewModel(
 
     private val _darkTheme = MutableStateFlow(false)
     val darkTheme: StateFlow<Boolean> = _darkTheme.asStateFlow()
+
+    private val syncControlFlow = combine(
+        repository.isInternetSyncEnabledFlow,
+        repository.isNetworkAvailableFlow,
+        repository.isSyncingPendingFlow,
+        repository.pendingUploadCountFlow,
+        repository.syncActivityLogsFlow,
+    ) { enabled, online, syncing, pending, logs ->
+        SyncControlBundle(enabled, online, syncing, pending, logs)
+    }
 
     val uiState: StateFlow<YardExpensesUiState> = combine(
         combine(
@@ -507,8 +531,9 @@ class MainViewModel(
         ) { expenses, received, notifications, unreadCount, cloudSync ->
             DataBundle(expenses, received, notifications, unreadCount, cloudSync, emptyList())
         },
+        syncControlFlow,
         transientState,
-    ) { (coreTriple, employeeLogs), dataBundle, local ->
+    ) { (coreTriple, employeeLogs), dataBundle, syncBundle, local ->
         val (session, users, yards) = coreTriple
         val rawUser = session?.let { s -> users.firstOrNull { it.id == s.loggedInUserId } }
         val currentUser = rawUser?.takeIf { it.isActive }
@@ -573,6 +598,11 @@ class MainViewModel(
                 },
             ),
             cloudSyncState = dataBundle.cloudSyncState,
+            isInternetSyncEnabled = syncBundle.isInternetSyncEnabled,
+            isNetworkAvailable = syncBundle.isNetworkAvailable,
+            isSyncingPending = syncBundle.isSyncingPending,
+            pendingUploadCount = syncBundle.pendingUploadCount,
+            syncActivityLogs = if (currentUser?.isManager == true) syncBundle.syncActivityLogs else emptyList(),
         )
     }.stateIn(
         scope = viewModelScope,
@@ -620,11 +650,67 @@ class MainViewModel(
     fun onCloudAuthChanged(successMessage: String? = null) {
         viewModelScope.launch {
             repository.refreshCloudSession()
+            if (uiState.value.isInternetSyncEnabled && uiState.value.isNetworkAvailable) {
+                repository.syncPendingRecords()
+            }
             if (!successMessage.isNullOrBlank()) {
                 _events.tryEmit(UiEvent.ShowMessage(successMessage))
             }
         }
     }
+
+    fun setNetworkAvailable(isOnline: Boolean) {
+        repository.setNetworkAvailable(isOnline)
+    }
+
+    fun toggleInternetSync(enabled: Boolean) {
+        val actor = uiState.value.currentUser ?: return
+        if (!actor.isManager) {
+            _events.tryEmit(
+                UiEvent.ShowMessage(
+                    YardExpenseRepository.SYNC_CONTROL_FORBIDDEN_MESSAGE,
+                    isError = true,
+                ),
+            )
+            return
+        }
+        viewModelScope.launch {
+            when (val result = repository.setInternetSyncEnabled(actor, enabled)) {
+                is RepoResult.Success -> {
+                    val msg = if (enabled) {
+                        "تم تشغيل المزامنة بالإنترنت — ستُرفع السجلات المعلقة تلقائياً عند توفر الشبكة"
+                    } else {
+                        "تم إيقاف المزامنة — يعمل التطبيق محلياً فقط دون حذف أي بيانات"
+                    }
+                    _events.tryEmit(UiEvent.ShowMessage(msg))
+                }
+                is RepoResult.Error -> {
+                    _events.tryEmit(UiEvent.ShowMessage(result.message, isError = true))
+                }
+            }
+        }
+    }
+
+    fun syncPendingNow() {
+        val state = uiState.value
+        if (!state.isInternetSyncEnabled) {
+            _events.tryEmit(UiEvent.ShowMessage("المزامنة متوقفة حالياً — شغّلها أولاً", isError = true))
+            return
+        }
+        if (!state.isNetworkAvailable) {
+            _events.tryEmit(UiEvent.ShowMessage("لا يوجد اتصال بالإنترنت حالياً", isError = true))
+            return
+        }
+        viewModelScope.launch {
+            val uploaded = repository.syncPendingRecords()
+            if (uploaded > 0) {
+                _events.tryEmit(UiEvent.ShowMessage("تم رفع $uploaded سجل بنجاح دون تكرار"))
+            } else {
+                _events.tryEmit(UiEvent.ShowMessage("لا توجد سجلات معلقة للرفع حالياً"))
+            }
+        }
+    }
+
 
     fun navigateTo(screen: AppScreen) {
         val user = uiState.value.currentUser ?: return

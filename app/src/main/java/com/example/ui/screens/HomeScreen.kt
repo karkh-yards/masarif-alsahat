@@ -71,6 +71,9 @@ import com.example.data.repository.CloudSyncStatus
 import com.example.ui.YardExpensesUiState
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudUpload
+import com.example.ui.theme.PendingAuditBg
+import com.example.ui.theme.PendingAuditText
 import com.example.ui.components.AppLogoBadge
 import com.example.ui.components.CategorySelectorGrid
 import com.example.ui.components.PillBadge
@@ -481,6 +484,74 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                CloudSyncStatus.SYNC_PAUSED -> {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp)
+                            .testTag("sync_paused_banner"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "المزامنة موقوفة • يعمل البرنامج محلياً فقط دون رفع أو حذف البيانات",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+                CloudSyncStatus.OFFLINE_PENDING -> {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp)
+                            .testTag("offline_pending_banner"),
+                        shape = RoundedCornerShape(12.dp),
+                        color = PendingAuditBg,
+                        border = BorderStroke(1.dp, PendingAuditText.copy(alpha = 0.4f)),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = null,
+                                tint = PendingAuditText,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (uiState.pendingUploadCount > 0) {
+                                    "لا يوجد إنترنت • ${uiState.pendingUploadCount} سجل بانتظار الرفع التلقائي"
+                                } else {
+                                    "لا يوجد إنترنت • تُحفظ السجلات الجديدة بحالة «بانتظار الرفع»"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = PendingAuditText,
+                                modifier = Modifier.weight(1f),
                             )
                         }
                     }

@@ -10,7 +10,10 @@ import com.example.data.local.ExpenseEntity
 import com.example.data.local.NotificationEntity
 import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
+import com.example.data.local.SyncActivityLogEntity
+import com.example.data.local.SyncStatus
 import com.example.data.local.YardEntity
+
 import com.google.android.gms.tasks.Task
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -125,6 +128,21 @@ data class FirestoreEmployeeChangeLog(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
+
+@Keep
+@IgnoreExtraProperties
+data class FirestoreSyncActivityLog(
+    @DocumentId val docId: String = "",
+    val ownerUid: String = "",
+    val numericId: Long = 0L,
+    val enabled: Boolean = true,
+    val actionLabel: String = "",
+    val changedByName: String = "",
+    val changedByRole: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
 
 data class FirebaseConfigStatus(
     val isConfigured: Boolean,
@@ -418,6 +436,8 @@ object FirebaseService {
                 auditedAt = auditedAt,
                 createdAt = createdMillis,
                 updatedAt = updatedMillis,
+                syncId = doc.id,
+                syncStatus = SyncStatus.SYNCED.name,
             )
         } catch (e: Exception) {
             Log.e("FirebaseService", "Error parsing expense doc ${doc.id}", e)
@@ -461,6 +481,8 @@ object FirebaseService {
                 auditedByName = auditedByName,
                 auditedAt = auditedAt,
                 createdAt = createdMillis,
+                syncId = doc.id,
+                syncStatus = SyncStatus.SYNCED.name,
             )
         } catch (e: Exception) {
             Log.e("FirebaseService", "Error parsing received doc ${doc.id}", e)
@@ -545,6 +567,33 @@ object FirebaseService {
             null
         }
     }
+
+    fun docToSyncActivityLog(doc: DocumentSnapshot): SyncActivityLogEntity? {
+        return try {
+            if (!doc.exists()) return null
+            val numericId = readLong(doc, "numericId", 0L)
+            val id = if (numericId > 0L) numericId else safeNumericIdFromDocId(doc.id)
+            val createdMillis = readTimestampMillis(doc, "createdAt")
+                ?: readTimestampMillis(doc, "updatedAt")
+                ?: System.currentTimeMillis()
+            val enabled = readBoolean(doc, "enabled", true)
+            val actionLabel = readString(doc, "actionLabel").ifBlank {
+                if (enabled) "تشغيل" else "إيقاف"
+            }
+            SyncActivityLogEntity(
+                id = id,
+                enabled = enabled,
+                actionLabel = actionLabel,
+                changedByName = readString(doc, "changedByName"),
+                changedByRole = readString(doc, "changedByRole"),
+                createdAt = createdMillis,
+            )
+        } catch (e: Exception) {
+            Log.e("FirebaseService", "Error parsing sync activity log doc ${doc.id}", e)
+            null
+        }
+    }
+
 
     /**
      * Generates a stable positive 53-bit-safe numeric ID from a Firestore document ID

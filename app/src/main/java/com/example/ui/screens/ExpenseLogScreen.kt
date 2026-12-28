@@ -67,6 +67,7 @@ import com.example.data.local.AuditFilter
 import com.example.data.local.DateFilter
 import com.example.data.local.ExpenseCategory
 import com.example.data.local.ExpenseEntity
+import com.example.data.local.SyncStatus
 import com.example.ui.YardExpensesUiState
 import com.example.ui.components.ActionPillButton
 import com.example.ui.components.AuditStatusChip
@@ -79,6 +80,8 @@ import com.example.ui.theme.DeletePillBackground
 import com.example.ui.theme.DeletePillText
 import com.example.ui.theme.EditChipBg
 import com.example.ui.theme.EditChipText
+import com.example.ui.theme.PendingAuditBg
+import com.example.ui.theme.PendingAuditText
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Assessment
 import com.example.util.ExpensePdfExporter
@@ -943,6 +946,15 @@ private fun ExpenseLogCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (expense.syncStatus == SyncStatus.PENDING_UPLOAD.name || expense.syncStatus == SyncStatus.LOCAL_ONLY.name) {
+                        val isPending = expense.syncStatus == SyncStatus.PENDING_UPLOAD.name
+                        Spacer(modifier = Modifier.height(4.dp))
+                        PillBadge(
+                            text = if (isPending) "بانتظار الرفع" else "محلي فقط",
+                            containerColor = if (isPending) PendingAuditBg else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = if (isPending) PendingAuditText else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     if (expense.note.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(

@@ -336,6 +336,31 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SyncActivityLog": {
+      "title": "SyncActivityLog",
+      "description": "Immutable audit log recording who enabled or disabled internet sync and when.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "description": "Firebase Auth UID of the manager/supervisor." },
+        "numericId": { "type": "integer", "description": "Stable numeric log ID." },
+        "enabled": { "type": "boolean", "description": "Resulting internet sync state (true = enabled, false = disabled)." },
+        "actionLabel": { "type": "string", "description": "Arabic action label (تشغيل / إيقاف)." },
+        "changedByName": { "type": "string", "description": "Display name with role of the actor." },
+        "changedByRole": { "type": "string", "description": "Arabic role title of the actor." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "numericId",
+        "enabled",
+        "actionLabel",
+        "changedByName",
+        "changedByRole",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -362,6 +387,10 @@
     "/yard_accounts/{accountId}": {
       "schema": { "$ref": "#/entities/YardAccount" },
       "description": "Manager-controlled yard login accounts with PBKDF2-hashed credentials only."
+    },
+    "/sync_activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/SyncActivityLog" },
+      "description": "Immutable manager/supervisor sync toggle audit log."
     }
   }
 }

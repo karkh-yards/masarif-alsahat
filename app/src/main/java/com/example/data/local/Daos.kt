@@ -153,7 +153,32 @@ interface ExpenseDao {
         "UPDATE expenses SET isAudited = :audited, auditedByName = :auditorName, auditedAt = :auditedAt WHERE id = :id",
     )
     suspend fun setAuditStatus(id: Long, audited: Boolean, auditorName: String?, auditedAt: Long?)
+
+    @Query("SELECT * FROM expenses WHERE syncId = :syncId LIMIT 1")
+    suspend fun getExpenseBySyncId(syncId: String): ExpenseEntity?
+
+    @Query("SELECT * FROM expenses WHERE syncStatus = :status ORDER BY createdAt ASC")
+    suspend fun getExpensesBySyncStatus(status: String): List<ExpenseEntity>
+
+    @Query("SELECT * FROM expenses WHERE syncStatus IN (:statuses) ORDER BY createdAt ASC")
+    suspend fun getExpensesBySyncStatuses(statuses: List<String>): List<ExpenseEntity>
+
+    @Query("UPDATE expenses SET syncStatus = :status WHERE id = :id")
+    suspend fun updateExpenseSyncStatus(id: Long, status: String)
+
+    @Query("UPDATE expenses SET syncStatus = :status, syncId = :syncId WHERE id = :id")
+    suspend fun updateExpenseSyncInfo(id: Long, syncId: String, status: String)
+
+    @Query("SELECT COUNT(*) FROM expenses WHERE syncStatus = 'PENDING_UPLOAD'")
+    fun observePendingUploadCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM expenses WHERE syncStatus IN ('PENDING_UPLOAD', 'LOCAL_ONLY')")
+    fun observeUnsyncedCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExpense(expense: ExpenseEntity): Long
 }
+
 
 @Dao
 interface ReceivedAmountDao {
@@ -197,7 +222,32 @@ interface ReceivedAmountDao {
         "UPDATE received_amounts SET isAudited = :audited, auditedByName = :auditorName, auditedAt = :auditedAt WHERE id = :id",
     )
     suspend fun setReceivedAuditStatus(id: Long, audited: Boolean, auditorName: String?, auditedAt: Long?)
+
+    @Query("SELECT * FROM received_amounts WHERE syncId = :syncId LIMIT 1")
+    suspend fun getReceivedAmountBySyncId(syncId: String): ReceivedAmountEntity?
+
+    @Query("SELECT * FROM received_amounts WHERE syncStatus = :status ORDER BY createdAt ASC")
+    suspend fun getReceivedAmountsBySyncStatus(status: String): List<ReceivedAmountEntity>
+
+    @Query("SELECT * FROM received_amounts WHERE syncStatus IN (:statuses) ORDER BY createdAt ASC")
+    suspend fun getReceivedAmountsBySyncStatuses(statuses: List<String>): List<ReceivedAmountEntity>
+
+    @Query("UPDATE received_amounts SET syncStatus = :status WHERE id = :id")
+    suspend fun updateReceivedSyncStatus(id: Long, status: String)
+
+    @Query("UPDATE received_amounts SET syncStatus = :status, syncId = :syncId WHERE id = :id")
+    suspend fun updateReceivedSyncInfo(id: Long, syncId: String, status: String)
+
+    @Query("SELECT COUNT(*) FROM received_amounts WHERE syncStatus = 'PENDING_UPLOAD'")
+    fun observePendingUploadCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM received_amounts WHERE syncStatus IN ('PENDING_UPLOAD', 'LOCAL_ONLY')")
+    fun observeUnsyncedCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReceivedAmount(entity: ReceivedAmountEntity): Long
 }
+
 
 @Dao
 interface NotificationDao {
@@ -246,3 +296,28 @@ interface SessionDao {
     @Query("DELETE FROM app_session")
     suspend fun clearSession()
 }
+
+@Dao
+interface SyncSettingsDao {
+    @Query("SELECT * FROM sync_settings WHERE id = 1 LIMIT 1")
+    fun observeSyncSettings(): Flow<SyncSettingsEntity?>
+
+    @Query("SELECT * FROM sync_settings WHERE id = 1 LIMIT 1")
+    suspend fun getSyncSettings(): SyncSettingsEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveSyncSettings(settings: SyncSettingsEntity)
+}
+
+@Dao
+interface SyncActivityLogDao {
+    @Query("SELECT * FROM sync_activity_logs ORDER BY createdAt DESC")
+    fun observeAllLogs(): Flow<List<SyncActivityLogEntity>>
+
+    @Query("SELECT * FROM sync_activity_logs ORDER BY createdAt DESC")
+    suspend fun getAllLogs(): List<SyncActivityLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertLog(log: SyncActivityLogEntity): Long
+}
+

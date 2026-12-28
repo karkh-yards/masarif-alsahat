@@ -15,6 +15,9 @@ import com.example.data.local.PasswordHasher
 import com.example.data.local.ReceivedAmountEntity
 import com.example.data.local.ReceivedSource
 import com.example.data.local.SessionEntity
+import com.example.data.local.SyncActivityLogEntity
+import com.example.data.local.SyncSettingsEntity
+import com.example.data.local.SyncStatus
 import com.example.data.local.UserEntity
 import com.example.data.local.UserRole
 import com.example.data.local.YardEntity
@@ -39,7 +42,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
 
 sealed class RepoResult<out T> {
     data class Success<T>(val value: T) : RepoResult<T>()
@@ -48,6 +53,8 @@ sealed class RepoResult<out T> {
 
 enum class CloudSyncStatus {
     OFFLINE_LOCAL_ONLY,
+    SYNC_PAUSED,
+    OFFLINE_PENDING,
     DISCONNECTED,
     CONNECTED_MANAGER,
     CONNECTED_SCOPED,
@@ -82,9 +89,28 @@ class YardExpenseRepository(
     private val notificationDao = database.notificationDao()
     private val employeeChangeLogDao = database.employeeChangeLogDao()
     private val sessionDao = database.sessionDao()
+    private val syncSettingsDao = database.syncSettingsDao()
+    private val syncActivityLogDao = database.syncActivityLogDao()
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val seedMutex = Mutex()
+    private val syncPendingMutex = Mutex()
+
+    private val _isInternetSyncEnabledFlow = MutableStateFlow(true)
+    val isInternetSyncEnabledFlow: StateFlow<Boolean> = _isInternetSyncEnabledFlow.asStateFlow()
+
+    private val _isNetworkAvailableFlow = MutableStateFlow(true)
+    val isNetworkAvailableFlow: StateFlow<Boolean> = _isNetworkAvailableFlow.asStateFlow()
+
+    private val _isSyncingPendingFlow = MutableStateFlow(false)
+    val isSyncingPendingFlow: StateFlow<Boolean> = _isSyncingPendingFlow.asStateFlow()
+
+    private val _pendingUploadCountFlow = MutableStateFlow(0)
+    val pendingUploadCountFlow: StateFlow<Int> = _pendingUploadCountFlow.asStateFlow()
+
+    private val _syncActivityLogsFlow = MutableStateFlow<List<SyncActivityLogEntity>>(emptyList())
+    val syncActivityLogsFlow: StateFlow<List<SyncActivityLogEntity>> = _syncActivityLogsFlow.asStateFlow()
+
 
     // Strictly empty before a valid username/code login succeeds
     private val _expensesFlow = MutableStateFlow<List<ExpenseEntity>>(emptyList())
@@ -148,30 +174,86 @@ class YardExpenseRepository(
     private var notificationsRoomJob: Job? = null
     private var yardsRoomJob: Job? = null
     private var employeeChangeLogsRoomJob: Job? = null
+    private var syncActivityLogsRoomJob: Job? = null
+    private var syncSettingsJob: Job? = null
 
     private var expensesListener: ListenerRegistration? = null
     private var receivedListener: ListenerRegistration? = null
     private var notificationsListener: ListenerRegistration? = null
     private var yardsListener: ListenerRegistration? = null
     private var employeeChangeLogsListener: ListenerRegistration? = null
+    private var syncActivityLogsListener: ListenerRegistration? = null
+
+    init {
+        syncSettingsJob = repoScope.launch {
+            runCatching {
+                val saved = syncSettingsDao.getSyncSettings()
+                if (saved != null) {
+                    _isInternetSyncEnabledFlow.value = saved.isInternetSyncEnabled
+                }
+            }
+            refreshPendingCount()
+        }
+        syncActivityLogsRoomJob = repoScope.launch {
+            runCatching {
+                syncActivityLogDao.observeAllLogs().collect { logs ->
+                    _syncActivityLogsFlow.value = logs.sortedByDescending { it.createdAt }
+                }
+            }
+        }
+    }
+
+    private fun generateSyncId(prefix: String): String {
+        return "${prefix}_${UUID.randomUUID().toString().replace("-", "")}"
+    }
+
+    private suspend fun refreshPendingCount() {
+        runCatching {
+            val expCount = expenseDao.getExpensesBySyncStatuses(
+                listOf(SyncStatus.PENDING_UPLOAD.name, SyncStatus.LOCAL_ONLY.name),
+            ).size
+            val recCount = receivedAmountDao.getReceivedAmountsBySyncStatuses(
+                listOf(SyncStatus.PENDING_UPLOAD.name, SyncStatus.LOCAL_ONLY.name),
+            ).size
+            _pendingUploadCountFlow.value = expCount + recCount
+        }
+    }
 
     private fun currentCloudUidOrNull(): String? {
         return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
     }
 
     private fun isCloudSessionActive(): Boolean {
-        return firestore != null && currentCloudUidOrNull() != null
+        return _isInternetSyncEnabledFlow.value &&
+            _isNetworkAvailableFlow.value &&
+            firestore != null &&
+            currentCloudUidOrNull() != null
     }
 
+
     private fun publishExpenses(localUser: UserEntity, cloudOnly: Boolean) {
-        val sourceList = if (cloudOnly) {
-            remoteExpensesByDocId.values.toList()
-        } else {
-            val merged = LinkedHashMap<Long, ExpenseEntity>()
-            localExpensesCache.forEach { merged[it.id] = it }
-            remoteExpensesByDocId.values.forEach { merged[it.id] = it }
-            merged.values.toList()
+        val merged = LinkedHashMap<String, ExpenseEntity>()
+        // Always retain remote synced records when available (never drop visible data when toggling sync off)
+        remoteExpensesByDocId.values.forEach { exp ->
+            val key = exp.syncId.ifBlank { "remote_${exp.id}" }
+            merged[key] = exp
         }
+        if (cloudOnly) {
+            // Keep unsynced local records (PENDING_UPLOAD / LOCAL_ONLY) visible until confirmed uploaded
+            localExpensesCache.forEach { exp ->
+                if (exp.syncStatus != SyncStatus.SYNCED.name) {
+                    val key = exp.syncId.ifBlank { "local_${exp.id}" }
+                    merged[key] = exp
+                }
+            }
+        } else {
+            // Offline / sync-paused mode: local rows take precedence over stale remote rows for the same syncId
+            localExpensesCache.forEach { exp ->
+                val key = exp.syncId.ifBlank { "local_${exp.id}" }
+                merged[key] = exp
+            }
+        }
+        val sourceList = merged.values.toList()
         val filtered = if (localUser.isManager) {
             // Manager sees ALL expenses across ALL workers and ALL yards (zero ownerUid/yardId filter)
             sourceList
@@ -184,14 +266,25 @@ class YardExpenseRepository(
     }
 
     private fun publishReceived(localUser: UserEntity, cloudOnly: Boolean) {
-        val sourceList = if (cloudOnly) {
-            remoteReceivedByDocId.values.toList()
-        } else {
-            val merged = LinkedHashMap<Long, ReceivedAmountEntity>()
-            localReceivedCache.forEach { merged[it.id] = it }
-            remoteReceivedByDocId.values.forEach { merged[it.id] = it }
-            merged.values.toList()
+        val merged = LinkedHashMap<String, ReceivedAmountEntity>()
+        remoteReceivedByDocId.values.forEach { rec ->
+            val key = rec.syncId.ifBlank { "remote_${rec.id}" }
+            merged[key] = rec
         }
+        if (cloudOnly) {
+            localReceivedCache.forEach { rec ->
+                if (rec.syncStatus != SyncStatus.SYNCED.name) {
+                    val key = rec.syncId.ifBlank { "local_${rec.id}" }
+                    merged[key] = rec
+                }
+            }
+        } else {
+            localReceivedCache.forEach { rec ->
+                val key = rec.syncId.ifBlank { "local_${rec.id}" }
+                merged[key] = rec
+            }
+        }
+        val sourceList = merged.values.toList()
         val filtered = if (localUser.isManager) {
             sourceList
         } else {
@@ -220,6 +313,7 @@ class YardExpenseRepository(
         _unreadNotificationCountFlow.value = sorted.count { !it.isRead }
     }
 
+
     /**
      * Attaches real-time Firestore listeners (single source of truth when cloud sync is required).
      * - Manager (غسان / عبدالله) with verified manager cloud session reads ALL yards, ALL expenses,
@@ -228,47 +322,150 @@ class YardExpenseRepository(
      * - When requireCloudSync == true and Firebase Auth is disconnected, Room expenses are NEVER
      *   served as fake cloud data; cloudSyncStateFlow surfaces DISCONNECTED honestly.
      */
+    private fun attachLocalRoomObservers(localUser: UserEntity, cloudOnly: Boolean) {
+        expensesRoomJob?.cancel()
+        receivedRoomJob?.cancel()
+        notificationsRoomJob?.cancel()
+        employeeChangeLogsRoomJob?.cancel()
+
+        if (localUser.isManager) {
+            expensesRoomJob = repoScope.launch {
+                expenseDao.observeAllExpenses().collect { list ->
+                    localExpensesCache = list
+                    publishExpenses(localUser, cloudOnly = cloudOnly)
+                }
+            }
+            receivedRoomJob = repoScope.launch {
+                receivedAmountDao.observeAllReceivedAmounts().collect { list ->
+                    localReceivedCache = list
+                    publishReceived(localUser, cloudOnly = cloudOnly)
+                }
+            }
+            if (!cloudOnly) {
+                notificationsRoomJob = repoScope.launch {
+                    notificationDao.observeAllNotifications().collect { list ->
+                        localNotificationsCache = list
+                        publishNotifications(localUser, cloudOnly = false)
+                    }
+                }
+                employeeChangeLogsRoomJob = repoScope.launch {
+                    employeeChangeLogDao.observeAllLogs().collect { list ->
+                        localEmployeeLogsCache = list
+                        _employeeChangeLogsFlow.value = list.sortedByDescending { it.createdAt }
+                    }
+                }
+            }
+        } else {
+            val yardId = localUser.assignedYardId
+            if (yardId != null) {
+                expensesRoomJob = repoScope.launch {
+                    expenseDao.observeExpensesForYard(yardId).collect { list ->
+                        localExpensesCache = list
+                        publishExpenses(localUser, cloudOnly = cloudOnly)
+                    }
+                }
+                receivedRoomJob = repoScope.launch {
+                    receivedAmountDao.observeReceivedAmountsForYard(yardId).collect { list ->
+                        localReceivedCache = list
+                        publishReceived(localUser, cloudOnly = cloudOnly)
+                    }
+                }
+            } else {
+                _expensesFlow.value = emptyList()
+                _receivedAmountsFlow.value = emptyList()
+            }
+            if (!cloudOnly) {
+                _notificationsFlow.value = emptyList()
+                _unreadNotificationCountFlow.value = 0
+                _employeeChangeLogsFlow.value = emptyList()
+            }
+        }
+    }
+
+    private fun stopCloudListenersOnly() {
+        expensesListener?.remove()
+        expensesListener = null
+        receivedListener?.remove()
+        receivedListener = null
+        notificationsListener?.remove()
+        notificationsListener = null
+        yardsListener?.remove()
+        yardsListener = null
+        employeeChangeLogsListener?.remove()
+        employeeChangeLogsListener = null
+        syncActivityLogsListener?.remove()
+        syncActivityLogsListener = null
+        notificationsInitialSnapshotLoaded = false
+        seenNotificationDocIds.clear()
+    }
+
+    private var activeLocalUserId: Long? = null
+
     fun activateSessionForUser(localUser: UserEntity, firebaseUser: FirebaseUser?) {
         val fs = firestore
         val uid = firebaseUser?.uid?.takeIf { it.isNotBlank() }
-        val scopeKey = "${uid ?: "no_cloud"}:${localUser.id}:${localUser.role}:${localUser.assignedYardId}:$requireCloudSync"
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
+        val scopeKey = "${uid ?: "no_cloud"}:${localUser.id}:${localUser.role}:${localUser.assignedYardId}:$requireCloudSync:$syncEnabled:$online"
         if (activeSessionScopeKey == scopeKey && (expensesListener != null || expensesRoomJob != null)) return
-        stopListening(clearData = false)
+        val preserveCaches = activeLocalUserId == localUser.id
+        stopListening(clearData = !preserveCaches)
         activeSessionScopeKey = scopeKey
+        activeLocalUserId = localUser.id
 
-        localExpensesCache = emptyList()
-        remoteExpensesByDocId = emptyMap()
-        localReceivedCache = emptyList()
-        remoteReceivedByDocId = emptyMap()
-        localNotificationsCache = emptyList()
-        remoteNotificationsByDocId = emptyMap()
-        localEmployeeLogsCache = emptyList()
-        remoteEmployeeLogsByDocId = emptyMap()
-        expenseDocIdsById.clear()
-        receivedDocIdsById.clear()
-        notificationDocIdsById.clear()
-        yardDocIdsById.clear()
-        seenNotificationDocIds.clear()
-        notificationsInitialSnapshotLoaded = false
+        if (!preserveCaches) {
+            localExpensesCache = emptyList()
+            remoteExpensesByDocId = emptyMap()
+            localReceivedCache = emptyList()
+            remoteReceivedByDocId = emptyMap()
+            localNotificationsCache = emptyList()
+            remoteNotificationsByDocId = emptyMap()
+            localEmployeeLogsCache = emptyList()
+            remoteEmployeeLogsByDocId = emptyMap()
+            expenseDocIdsById.clear()
+            receivedDocIdsById.clear()
+            notificationDocIdsById.clear()
+            yardDocIdsById.clear()
+            seenNotificationDocIds.clear()
+            notificationsInitialSnapshotLoaded = false
+        }
 
         // Always keep yards observable from Room until Firestore yards catalog loads
         yardsRoomJob = repoScope.launch {
             yardDao.observeAllYards().collect { localYards ->
-                if (localYards.isNotEmpty() && remoteExpensesByDocId.isEmpty() && _yardsFlow.value.isEmpty()) {
-                    _yardsFlow.value = localYards
-                } else if (localYards.isNotEmpty() && firestore == null) {
+                if (localYards.isNotEmpty() && (_yardsFlow.value.isEmpty() || !syncEnabled || firestore == null || !online)) {
                     _yardsFlow.value = localYards
                 }
             }
         }
 
-        // Strict cloud mode: NEVER fall back to Room SQLite for expenses when cloud auth is disconnected
+        // 1. Sync explicitly turned OFF by Manager/Supervisor -> run completely offline, preserve all data
+        if (!syncEnabled) {
+            _cloudSyncStateFlow.value = CloudSyncState(
+                status = CloudSyncStatus.SYNC_PAUSED,
+                userEmail = firebaseUser?.email,
+                message = SYNC_PAUSED_MESSAGE,
+                isCloudManager = false,
+            )
+            attachLocalRoomObservers(localUser, cloudOnly = false)
+            return
+        }
+
+        // 2. Sync is ON, but device is currently offline -> keep working locally with PENDING_UPLOAD queue
+        if (fs != null && !online) {
+            _cloudSyncStateFlow.value = CloudSyncState(
+                status = CloudSyncStatus.OFFLINE_PENDING,
+                userEmail = firebaseUser?.email,
+                message = OFFLINE_PENDING_MESSAGE,
+                isCloudManager = false,
+            )
+            attachLocalRoomObservers(localUser, cloudOnly = false)
+            return
+        }
+
+        // Strict cloud mode: NEVER hide local pending records; surface DISCONNECTED honestly
         if (requireCloudSync && (fs == null || firebaseUser == null || uid == null)) {
-            _expensesFlow.value = emptyList()
-            _receivedAmountsFlow.value = emptyList()
-            _notificationsFlow.value = emptyList()
-            _employeeChangeLogsFlow.value = emptyList()
-            _unreadNotificationCountFlow.value = 0
+            attachLocalRoomObservers(localUser, cloudOnly = false)
             _cloudSyncStateFlow.value = CloudSyncState(
                 status = CloudSyncStatus.DISCONNECTED,
                 userEmail = firebaseUser?.email,
@@ -289,56 +486,13 @@ class YardExpenseRepository(
                 message = null,
                 isCloudManager = false,
             )
-            if (localUser.isManager) {
-                expensesRoomJob = repoScope.launch {
-                    expenseDao.observeAllExpenses().collect { list ->
-                        localExpensesCache = list
-                        publishExpenses(localUser, cloudOnly = false)
-                    }
-                }
-                receivedRoomJob = repoScope.launch {
-                    receivedAmountDao.observeAllReceivedAmounts().collect { list ->
-                        localReceivedCache = list
-                        publishReceived(localUser, cloudOnly = false)
-                    }
-                }
-                notificationsRoomJob = repoScope.launch {
-                    notificationDao.observeAllNotifications().collect { list ->
-                        localNotificationsCache = list
-                        publishNotifications(localUser, cloudOnly = false)
-                    }
-                }
-                employeeChangeLogsRoomJob = repoScope.launch {
-                    employeeChangeLogDao.observeAllLogs().collect { list ->
-                        localEmployeeLogsCache = list
-                        _employeeChangeLogsFlow.value = list.sortedByDescending { it.createdAt }
-                    }
-                }
-            } else {
-                val yardId = localUser.assignedYardId
-                if (yardId != null) {
-                    expensesRoomJob = repoScope.launch {
-                        expenseDao.observeExpensesForYard(yardId).collect { list ->
-                            localExpensesCache = list
-                            publishExpenses(localUser, cloudOnly = false)
-                        }
-                    }
-                    receivedRoomJob = repoScope.launch {
-                        receivedAmountDao.observeReceivedAmountsForYard(yardId).collect { list ->
-                            localReceivedCache = list
-                            publishReceived(localUser, cloudOnly = false)
-                        }
-                    }
-                } else {
-                    _expensesFlow.value = emptyList()
-                    _receivedAmountsFlow.value = emptyList()
-                }
-                _notificationsFlow.value = emptyList()
-                _unreadNotificationCountFlow.value = 0
-                _employeeChangeLogsFlow.value = emptyList()
-            }
+            attachLocalRoomObservers(localUser, cloudOnly = false)
             return
         }
+
+        // Always observe local Room queue so PENDING_UPLOAD / LOCAL_ONLY records remain visible alongside cloud docs
+        attachLocalRoomObservers(localUser, cloudOnly = true)
+
 
         // Cloud Firestore real-time source of truth (zero Room shadowing for expenses/received/notifications)
         val isCloudManager = FirebaseService.isBootstrappedManager(firebaseUser)
@@ -523,6 +677,27 @@ class YardExpenseRepository(
                         _employeeChangeLogsFlow.value = map.values.sortedByDescending { it.createdAt }
                     }
                 }
+            syncActivityLogsListener = fs.collection("sync_activity_logs")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        if (auth?.currentUser?.uid == uid) {
+                            FirebaseService.handleFirestoreError(error, OperationType.LIST, "sync_activity_logs")
+                        }
+                        return@addSnapshotListener
+                    }
+                    if (snapshot != null) {
+                        val cloudLogs = snapshot.documents.mapNotNull { FirebaseService.docToSyncActivityLog(it) }
+                        if (cloudLogs.isNotEmpty()) {
+                            repoScope.launch {
+                                val localLogs = runCatching { syncActivityLogDao.getAllLogs() }.getOrDefault(emptyList())
+                                val merged = LinkedHashMap<String, SyncActivityLogEntity>()
+                                localLogs.forEach { merged["${it.createdAt}_${it.enabled}_${it.changedByName}"] = it }
+                                cloudLogs.forEach { merged["${it.createdAt}_${it.enabled}_${it.changedByName}"] = it }
+                                _syncActivityLogsFlow.value = merged.values.sortedByDescending { it.createdAt }
+                            }
+                        }
+                    }
+                }
         } else {
             _employeeChangeLogsFlow.value = emptyList()
         }
@@ -540,21 +715,11 @@ class YardExpenseRepository(
         employeeChangeLogsRoomJob?.cancel()
         employeeChangeLogsRoomJob = null
 
-        expensesListener?.remove()
-        expensesListener = null
-        receivedListener?.remove()
-        receivedListener = null
-        notificationsListener?.remove()
-        notificationsListener = null
-        yardsListener?.remove()
-        yardsListener = null
-        employeeChangeLogsListener?.remove()
-        employeeChangeLogsListener = null
+        stopCloudListenersOnly()
         activeSessionScopeKey = null
-        notificationsInitialSnapshotLoaded = false
-        seenNotificationDocIds.clear()
 
         if (clearData) {
+            activeLocalUserId = null
             localExpensesCache = emptyList()
             remoteExpensesByDocId = emptyMap()
             localReceivedCache = emptyList()
@@ -572,6 +737,230 @@ class YardExpenseRepository(
             _notificationsFlow.value = emptyList()
             _employeeChangeLogsFlow.value = emptyList()
             _unreadNotificationCountFlow.value = 0
+        }
+    }
+
+    /**
+     * Enables or disables internet sync. Strictly restricted to Managers & Supervisors.
+     * Turning sync OFF NEVER deletes any local or cloud data.
+     */
+    suspend fun setInternetSyncEnabled(
+        actor: UserEntity,
+        enabled: Boolean,
+        firebaseUser: FirebaseUser? = auth?.currentUser,
+    ): RepoResult<Unit> {
+        val activeActor = requireActiveActor(actor)
+            ?: return RepoResult.Error(ACCOUNT_DISABLED_MESSAGE)
+        if (!activeActor.isManager) {
+            return RepoResult.Error(SYNC_CONTROL_FORBIDDEN_MESSAGE)
+        }
+
+        val now = System.currentTimeMillis()
+        val actionLabel = if (enabled) "تشغيل" else "إيقاف"
+        val changedByName = activeActor.displayNameWithRole.take(100)
+        val changedByRole = activeActor.roleArabicLabel.take(60)
+
+        database.withTransaction {
+            syncSettingsDao.saveSyncSettings(
+                SyncSettingsEntity(
+                    id = 1,
+                    isInternetSyncEnabled = enabled,
+                    updatedAt = now,
+                    updatedByName = changedByName,
+                ),
+            )
+            syncActivityLogDao.insertLog(
+                SyncActivityLogEntity(
+                    enabled = enabled,
+                    actionLabel = actionLabel,
+                    changedByName = changedByName,
+                    changedByRole = changedByRole,
+                    createdAt = now,
+                ),
+            )
+        }
+
+        _isInternetSyncEnabledFlow.value = enabled
+        activeSessionScopeKey = null
+
+        if (!enabled) {
+            // Stop cloud listeners WITHOUT deleting or clearing any local or previously synced records
+            stopCloudListenersOnly()
+            attachLocalRoomObservers(activeActor, cloudOnly = false)
+            _cloudSyncStateFlow.value = CloudSyncState(
+                status = CloudSyncStatus.SYNC_PAUSED,
+                userEmail = firebaseUser?.email,
+                message = SYNC_PAUSED_MESSAGE,
+                isCloudManager = false,
+            )
+            refreshPendingCount()
+            return RepoResult.Success(Unit)
+        }
+
+        // Re-enabled: re-attach cloud session if online and trigger deduplicated upload of pending/local records
+        activateSessionForUser(activeActor, firebaseUser)
+        val fs = firestore
+        if (_isNetworkAvailableFlow.value && fs != null && firebaseUser != null) {
+            val syncLogId = generateSyncId("synclog")
+            if (FirebaseService.isBootstrappedManager(firebaseUser)) {
+                runCatching {
+                    fs.collection("sync_activity_logs").document(syncLogId).set(
+                        mapOf(
+                            "ownerUid" to firebaseUser.uid,
+                            "numericId" to FirebaseService.safeNumericIdFromDocId(syncLogId),
+                            "enabled" to true,
+                            "actionLabel" to actionLabel,
+                            "changedByName" to changedByName,
+                            "changedByRole" to changedByRole,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    ).await()
+                }
+            }
+            syncPendingRecords()
+        } else {
+            refreshPendingCount()
+        }
+        return RepoResult.Success(Unit)
+    }
+
+    /**
+     * Called by NetworkMonitor (or tests) when internet availability changes.
+     * Automatically resumes syncing pending records without duplicates once connectivity returns.
+     */
+    fun setNetworkAvailable(isOnline: Boolean) {
+        val previous = _isNetworkAvailableFlow.value
+        _isNetworkAvailableFlow.value = isOnline
+        if (previous == isOnline) return
+
+        repoScope.launch {
+            val activeSession = runCatching { sessionDao.getSession() }.getOrNull()
+            val activeUser = activeSession?.let { runCatching { userDao.getUserById(it.loggedInUserId) }.getOrNull() }
+            if (activeUser == null || !activeUser.isActive) return@launch
+            if (!_isInternetSyncEnabledFlow.value) return@launch
+
+            activeSessionScopeKey = null
+            activateSessionForUser(activeUser, auth?.currentUser)
+            if (isOnline) {
+                syncPendingRecords()
+            } else {
+                refreshPendingCount()
+            }
+        }
+    }
+
+    /**
+     * Uploads any locally queued records (PENDING_UPLOAD or LOCAL_ONLY) using deterministic
+     * Firestore document IDs (`syncId`) to guarantee zero duplicates on retries.
+     */
+    suspend fun syncPendingRecords(): Int {
+        if (!_isInternetSyncEnabledFlow.value) return 0
+        val fs = firestore ?: return 0
+        val uid = currentCloudUidOrNull() ?: return 0
+        if (!_isNetworkAvailableFlow.value) return 0
+
+        return syncPendingMutex.withLock {
+            if (!_isInternetSyncEnabledFlow.value || !_isNetworkAvailableFlow.value) return@withLock 0
+            _isSyncingPendingFlow.value = true
+            var uploadedCount = 0
+            try {
+                val statuses = listOf(SyncStatus.PENDING_UPLOAD.name, SyncStatus.LOCAL_ONLY.name)
+                val pendingExpenses = expenseDao.getExpensesBySyncStatuses(statuses)
+                for (exp in pendingExpenses) {
+                    if (!_isInternetSyncEnabledFlow.value || !_isNetworkAvailableFlow.value) break
+                    val docId = exp.syncId.ifBlank { generateSyncId("exp") }
+                    if (exp.syncId.isBlank()) {
+                        expenseDao.updateExpenseSyncInfo(exp.id, docId, exp.syncStatus)
+                    }
+                    val numericId = FirebaseService.safeNumericIdFromDocId(docId)
+                    try {
+                        val expenseMap = mapOf<String, Any>(
+                            "ownerUid" to uid,
+                            "numericId" to numericId,
+                            "yardId" to exp.yardId,
+                            "userId" to exp.userId,
+                            "yardNameSnapshot" to exp.yardNameSnapshot.trim().take(100),
+                            "userNameSnapshot" to exp.userNameSnapshot.trim().take(100),
+                            "category" to exp.category,
+                            "amountIqd" to exp.amountIqd,
+                            "note" to exp.note.trim().take(500),
+                            "audited" to false,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                        fs.collection("expenses").document(docId).set(expenseMap).await()
+                        expenseDocIdsById[numericId] = docId
+
+                        // Deterministic notification ID prevents duplicate alerts on retry
+                        val notifDocId = "notif_$docId"
+                        val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocId)
+                        val notifMap = mapOf<String, Any>(
+                            "ownerUid" to uid,
+                            "numericId" to notifNumericId,
+                            "yardId" to exp.yardId,
+                            "yardName" to exp.yardNameSnapshot.trim().take(100),
+                            "userName" to exp.userNameSnapshot.trim().take(100),
+                            "category" to exp.category,
+                            "amountIqd" to exp.amountIqd,
+                            "note" to exp.note.trim().take(500),
+                            "read" to false,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                        runCatching {
+                            fs.collection("notifications").document(notifDocId).set(notifMap).await()
+                            notificationDocIdsById[notifNumericId] = notifDocId
+                        }
+
+                        expenseDao.updateExpenseSyncStatus(exp.id, SyncStatus.SYNCED.name)
+                        uploadedCount++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        FirebaseService.handleFirestoreError(e, OperationType.CREATE, "expenses/$docId")
+                    }
+                }
+
+                val pendingReceived = receivedAmountDao.getReceivedAmountsBySyncStatuses(statuses)
+                for (rec in pendingReceived) {
+                    if (!_isInternetSyncEnabledFlow.value || !_isNetworkAvailableFlow.value) break
+                    val docId = rec.syncId.ifBlank { generateSyncId("rec") }
+                    if (rec.syncId.isBlank()) {
+                        receivedAmountDao.updateReceivedSyncInfo(rec.id, docId, rec.syncStatus)
+                    }
+                    val numericId = FirebaseService.safeNumericIdFromDocId(docId)
+                    try {
+                        val map = mapOf<String, Any>(
+                            "ownerUid" to uid,
+                            "numericId" to numericId,
+                            "yardId" to rec.yardId,
+                            "userId" to rec.userId,
+                            "yardNameSnapshot" to rec.yardNameSnapshot.trim().take(100),
+                            "userNameSnapshot" to rec.userNameSnapshot.trim().take(100),
+                            "source" to rec.source,
+                            "customSourceTitle" to rec.customSourceTitle.trim().take(150),
+                            "amountIqd" to rec.amountIqd,
+                            "note" to rec.note.trim().take(500),
+                            "audited" to false,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        )
+                        fs.collection("received_amounts").document(docId).set(map).await()
+                        receivedDocIdsById[numericId] = docId
+                        receivedAmountDao.updateReceivedSyncStatus(rec.id, SyncStatus.SYNCED.name)
+                        uploadedCount++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        FirebaseService.handleFirestoreError(e, OperationType.CREATE, "received_amounts/$docId")
+                    }
+                }
+            } finally {
+                _isSyncingPendingFlow.value = false
+                refreshPendingCount()
+            }
+            uploadedCount
         }
     }
 
@@ -762,10 +1151,19 @@ class YardExpenseRepository(
             val firebaseUser = auth?.currentUser
             ensureSeeded(firebaseUser)
 
+            val savedSettings = syncSettingsDao.getSyncSettings()
+            if (savedSettings != null) {
+                _isInternetSyncEnabledFlow.value = savedSettings.isInternetSyncEnabled
+            }
+            refreshPendingCount()
+
             val existingSession = sessionDao.getSession()
             val activeUser = existingSession?.let { userDao.getUserById(it.loggedInUserId) }
             if (activeUser != null && activeUser.isActive) {
                 activateSessionForUser(activeUser, firebaseUser)
+                if (_isInternetSyncEnabledFlow.value && _isNetworkAvailableFlow.value) {
+                    repoScope.launch { syncPendingRecords() }
+                }
                 RepoResult.Success(activeUser)
             } else {
                 sessionDao.clearSession()
@@ -876,19 +1274,20 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
+        val syncId = generateSyncId("exp")
 
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        // When sync is ON, online, and authenticated: try cloud first with deterministic docId (syncId),
+        // falling back cleanly to local PENDING_UPLOAD on transient/network failure so no data is lost.
+        if (syncEnabled && online && fs != null && uid != null) {
+            val expenseDocRef = fs.collection("expenses").document(syncId)
+            val expenseNumericId = FirebaseService.safeNumericIdFromDocId(syncId)
+            val notifDocId = "notif_$syncId"
+            val notifDocRef = fs.collection("notifications").document(notifDocId)
+            val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocId)
 
-        // Strict Cloud Firestore path (no local Room shadowing when cloud sync is active)
-        if (fs != null && uid != null) {
-            val expenseDocRef = fs.collection("expenses").document()
-            val expenseNumericId = FirebaseService.safeNumericIdFromDocId(expenseDocRef.id)
-            val notifDocRef = fs.collection("notifications").document()
-            val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocRef.id)
-
-            return try {
+            val cloudResult = try {
                 val expenseMap = mapOf<String, Any>(
                     "ownerUid" to uid,
                     "numericId" to expenseNumericId,
@@ -904,7 +1303,7 @@ class YardExpenseRepository(
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
                 expenseDocRef.set(expenseMap).await()
-                expenseDocIdsById[expenseNumericId] = expenseDocRef.id
+                expenseDocIdsById[expenseNumericId] = syncId
 
                 val notifMap = mapOf<String, Any>(
                     "ownerUid" to uid,
@@ -919,18 +1318,29 @@ class YardExpenseRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
-                notifDocRef.set(notifMap).await()
-                notificationDocIdsById[notifNumericId] = notifDocRef.id
+                runCatching {
+                    notifDocRef.set(notifMap).await()
+                    notificationDocIdsById[notifNumericId] = notifDocId
+                }
                 RepoResult.Success(expenseNumericId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "expenses/${expenseDocRef.id}")
-                RepoResult.Error("تعذر حفظ المصروف في السحابة: ${e.localizedMessage ?: "تحقق من الاتصال والصلاحيات"}")
+                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "expenses/$syncId")
+                null
             }
+            if (cloudResult != null) return cloudResult
         }
 
-        // Offline unit test mode (firestore == null && !requireCloudSync)
+        // Offline / Sync-Paused / Transient Cloud Failure -> Save locally in Room without losing work
+        val targetSyncStatus = if (!syncEnabled) {
+            SyncStatus.LOCAL_ONLY
+        } else if (fs == null && !requireCloudSync) {
+            SyncStatus.SYNCED
+        } else {
+            SyncStatus.PENDING_UPLOAD
+        }
+
         val now = System.currentTimeMillis()
         var createdNotification: NotificationEntity? = null
         val expenseId = database.withTransaction {
@@ -948,6 +1358,8 @@ class YardExpenseRepository(
                     auditedAt = null,
                     createdAt = now,
                     updatedAt = now,
+                    syncId = syncId,
+                    syncStatus = targetSyncStatus.name,
                 ),
             )
             val notifEntity = NotificationEntity(
@@ -964,6 +1376,7 @@ class YardExpenseRepository(
             createdNotification = notifEntity.copy(id = notifId)
             id
         }
+        refreshPendingCount()
         createdNotification?.let { onNewNotificationAlert?.invoke(it) }
         return RepoResult.Success(expenseId)
     }
@@ -985,27 +1398,19 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
+        val cloudMode = syncEnabled && online && fs != null && uid != null
 
-        val cloudMode = fs != null && uid != null
         val existing = if (activeActor.isManager) {
-            if (cloudMode) {
-                _expensesFlow.value.firstOrNull { it.id == expenseId }
-                    ?: remoteExpensesByDocId.values.firstOrNull { it.id == expenseId }
-            } else {
-                expenseDao.getExpenseById(expenseId)
-                    ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
-            }
+            expenseDao.getExpenseById(expenseId)
+                ?: _expensesFlow.value.firstOrNull { it.id == expenseId }
+                ?: remoteExpensesByDocId.values.firstOrNull { it.id == expenseId }
         } else {
             val yardId = activeActor.assignedYardId
                 ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
-            if (cloudMode) {
-                _expensesFlow.value.firstOrNull { it.id == expenseId && it.yardId == yardId && it.userId == activeActor.id }
-            } else {
-                expenseDao.getExpenseByIdAndYard(expenseId, yardId)?.takeIf { it.userId == activeActor.id }
-            }
+            expenseDao.getExpenseByIdAndYard(expenseId, yardId)?.takeIf { it.userId == activeActor.id }
+                ?: _expensesFlow.value.firstOrNull { it.id == expenseId && it.yardId == yardId && it.userId == activeActor.id }
         } ?: return RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
 
         val cleanNote = newNoteRaw.trim().take(500)
@@ -1017,9 +1422,9 @@ class YardExpenseRepository(
             null
         }
 
-        if (cloudMode && fs != null) {
-            val docId = expenseDocIdsById[expenseId] ?: expenseId.toString()
-            return try {
+        if (cloudMode && fs != null && existing.syncStatus == SyncStatus.SYNCED.name) {
+            val docId = existing.syncId.ifBlank { expenseDocIdsById[expenseId] ?: expenseId.toString() }
+            val cloudOk = try {
                 val updates = buildMap<String, Any> {
                     put("category", newCategory.name)
                     put("amountIqd", newAmountIqd)
@@ -1036,20 +1441,33 @@ class YardExpenseRepository(
                     put("updatedAt", FieldValue.serverTimestamp())
                 }
                 fs.collection("expenses").document(docId).update(updates).await()
-                RepoResult.Success(Unit)
+                true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "expenses/$docId")
-                RepoResult.Error("تعذر تعديل المصروف في السحابة: ${e.localizedMessage ?: "تحقق من الصلاحيات"}")
+                false
             }
+            if (cloudOk) return RepoResult.Success(Unit)
         }
 
-        // Offline unit test mode
+        // Offline / Sync-Paused / Unsynced local record edit -> persist to Room and mark pending if sync is ON
         val now = System.currentTimeMillis()
+        val effectiveSyncId = existing.syncId.ifBlank {
+            expenseDocIdsById[existing.id] ?: generateSyncId("exp")
+        }
+        val targetSyncStatus = if (!syncEnabled) {
+            SyncStatus.LOCAL_ONLY
+        } else if (fs == null && !requireCloudSync) {
+            SyncStatus.SYNCED
+        } else {
+            SyncStatus.PENDING_UPLOAD
+        }
         val updatedRows = database.withTransaction {
-            val count = if (activeActor.isManager) {
-                expenseDao.updateExpense(
+            val localMatch = expenseDao.getExpenseBySyncId(effectiveSyncId)
+                ?: expenseDao.getExpenseById(existing.id)
+            val count = if (localMatch == null) {
+                expenseDao.upsertExpense(
                     existing.copy(
                         yardId = reassignedYard?.id ?: existing.yardId,
                         yardNameSnapshot = reassignedYard?.name?.trim() ?: existing.yardNameSnapshot,
@@ -1060,19 +1478,42 @@ class YardExpenseRepository(
                         auditedByName = null,
                         auditedAt = null,
                         updatedAt = now,
+                        syncId = effectiveSyncId,
+                        syncStatus = targetSyncStatus.name,
+                    ),
+                )
+                1
+            } else if (activeActor.isManager) {
+                expenseDao.updateExpense(
+                    localMatch.copy(
+                        yardId = reassignedYard?.id ?: localMatch.yardId,
+                        yardNameSnapshot = reassignedYard?.name?.trim() ?: localMatch.yardNameSnapshot,
+                        category = newCategory.name,
+                        amountIqd = newAmountIqd,
+                        note = cleanNote,
+                        isAudited = false,
+                        auditedByName = null,
+                        auditedAt = null,
+                        updatedAt = now,
+                        syncId = effectiveSyncId,
+                        syncStatus = targetSyncStatus.name,
                     ),
                 )
                 1
             } else {
                 val yardId = activeActor.assignedYardId ?: return@withTransaction 0
-                expenseDao.updateExpenseForYard(
-                    id = existing.id,
+                val updated = expenseDao.updateExpenseForYard(
+                    id = localMatch.id,
                     yardId = yardId,
                     category = newCategory.name,
                     amountIqd = newAmountIqd,
                     note = cleanNote,
                     updatedAt = now,
                 )
+                if (updated > 0) {
+                    expenseDao.updateExpenseSyncInfo(localMatch.id, effectiveSyncId, targetSyncStatus.name)
+                }
+                updated
             }
             if (count > 0 && !activeActor.isManager) {
                 val yardForActor = yardDao.getYardById(existing.yardId)
@@ -1105,6 +1546,7 @@ class YardExpenseRepository(
         return if (updatedRows == 0) {
             RepoResult.Error("لا يمكنك تعديل مصروف يخص ساحة أخرى")
         } else {
+            refreshPendingCount()
             RepoResult.Success(Unit)
         }
     }
@@ -1165,19 +1607,20 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
 
         if (!activeActor.isManager && (expense.yardId != activeActor.assignedYardId || expense.userId != activeActor.id)) {
             return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
         }
 
-        if (fs != null && uid != null) {
-            val docId = expenseDocIdsById[expense.id] ?: expense.id.toString()
+        if (expense.syncStatus == SyncStatus.SYNCED.name && syncEnabled && online && fs != null && uid != null) {
+            val docId = expense.syncId.ifBlank { expenseDocIdsById[expense.id] ?: expense.id.toString() }
             return try {
                 fs.collection("expenses").document(docId).delete().await()
                 expenseDocIdsById.remove(expense.id)
+                runCatching { expenseDao.deleteExpense(expense) }
+                refreshPendingCount()
                 RepoResult.Success(Unit)
             } catch (e: CancellationException) {
                 throw e
@@ -1198,6 +1641,7 @@ class YardExpenseRepository(
                     return RepoResult.Error("لا يمكنك حذف مصروف يخص ساحة أخرى")
                 }
             }
+            refreshPendingCount()
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1304,14 +1748,14 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
+        val syncId = generateSyncId("rec")
 
-        if (fs != null && uid != null) {
-            val docRef = fs.collection("received_amounts").document()
-            val recNumericId = FirebaseService.safeNumericIdFromDocId(docRef.id)
-            return try {
+        if (syncEnabled && online && fs != null && uid != null) {
+            val docRef = fs.collection("received_amounts").document(syncId)
+            val recNumericId = FirebaseService.safeNumericIdFromDocId(syncId)
+            val cloudResult = try {
                 val map = mapOf<String, Any>(
                     "ownerUid" to uid,
                     "numericId" to recNumericId,
@@ -1328,11 +1772,12 @@ class YardExpenseRepository(
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
                 docRef.set(map).await()
-                receivedDocIdsById[recNumericId] = docRef.id
+                receivedDocIdsById[recNumericId] = syncId
 
                 if (!activeActor.isManager) {
-                    val notifDocRef = fs.collection("notifications").document()
-                    val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocRef.id)
+                    val notifDocId = "notif_$syncId"
+                    val notifDocRef = fs.collection("notifications").document(notifDocId)
+                    val notifNumericId = FirebaseService.safeNumericIdFromDocId(notifDocId)
                     val summaryNote = buildString {
                         append("مبلغ مستلم: $sourceLabel")
                         if (note.isNotBlank()) append(" • $note")
@@ -1350,16 +1795,27 @@ class YardExpenseRepository(
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp(),
                     )
-                    notifDocRef.set(notifMap).await()
-                    notificationDocIdsById[notifNumericId] = notifDocRef.id
+                    runCatching {
+                        notifDocRef.set(notifMap).await()
+                        notificationDocIdsById[notifNumericId] = notifDocId
+                    }
                 }
                 RepoResult.Success(recNumericId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "received_amounts/${docRef.id}")
-                RepoResult.Error("تعذر حفظ المبلغ المستلم في السحابة")
+                FirebaseService.handleFirestoreError(e, OperationType.CREATE, "received_amounts/$syncId")
+                null
             }
+            if (cloudResult != null) return cloudResult
+        }
+
+        val targetSyncStatus = if (!syncEnabled) {
+            SyncStatus.LOCAL_ONLY
+        } else if (fs == null && !requireCloudSync) {
+            SyncStatus.SYNCED
+        } else {
+            SyncStatus.PENDING_UPLOAD
         }
 
         val now = System.currentTimeMillis()
@@ -1378,6 +1834,8 @@ class YardExpenseRepository(
                     auditedByName = null,
                     auditedAt = null,
                     createdAt = now,
+                    syncId = syncId,
+                    syncStatus = targetSyncStatus.name,
                 ),
             )
             if (!activeActor.isManager) {
@@ -1400,6 +1858,7 @@ class YardExpenseRepository(
             }
             id
         }
+        refreshPendingCount()
         return RepoResult.Success(insertedId)
     }
 
@@ -1429,28 +1888,19 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
+        val cloudMode = syncEnabled && online && fs != null && uid != null
 
-        val cloudMode = fs != null && uid != null
         val existing = if (activeActor.isManager) {
-            if (cloudMode) {
-                _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
-                    ?: remoteReceivedByDocId.values.firstOrNull { it.id == receivedId }
-            } else {
-                receivedAmountDao.getReceivedAmountById(receivedId)
-                    ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
-            }
+            receivedAmountDao.getReceivedAmountById(receivedId)
+                ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
+                ?: remoteReceivedByDocId.values.firstOrNull { it.id == receivedId }
         } else {
             val yardId = activeActor.assignedYardId
                 ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
-            val candidate = if (cloudMode) {
-                _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
-            } else {
-                receivedAmountDao.getReceivedAmountById(receivedId)
-                    ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
-            }
+            val candidate = receivedAmountDao.getReceivedAmountById(receivedId)
+                ?: _receivedAmountsFlow.value.firstOrNull { it.id == receivedId }
             candidate?.takeIf { it.yardId == yardId && it.userId == activeActor.id }
         } ?: return RepoResult.Error("لا يمكنك تعديل سجل يخص ساحة أخرى")
 
@@ -1463,9 +1913,9 @@ class YardExpenseRepository(
             null
         }
 
-        if (cloudMode && fs != null) {
-            val docId = receivedDocIdsById[receivedId] ?: receivedId.toString()
-            return try {
+        if (cloudMode && fs != null && existing.syncStatus == SyncStatus.SYNCED.name) {
+            val docId = existing.syncId.ifBlank { receivedDocIdsById[receivedId] ?: receivedId.toString() }
+            val cloudOk = try {
                 val updates = buildMap<String, Any> {
                     put("source", newSource.name)
                     put("customSourceTitle", cleanCustomTitle)
@@ -1483,17 +1933,31 @@ class YardExpenseRepository(
                     put("updatedAt", FieldValue.serverTimestamp())
                 }
                 fs.collection("received_amounts").document(docId).update(updates).await()
-                RepoResult.Success(Unit)
+                true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 FirebaseService.handleFirestoreError(e, OperationType.UPDATE, "received_amounts/$docId")
-                RepoResult.Error("تعذر تعديل المبلغ المستلم في السحابة")
+                false
             }
+            if (cloudOk) return RepoResult.Success(Unit)
         }
 
-        val updatedRows = if (activeActor.isManager) {
-            receivedAmountDao.updateReceivedAmount(
+        val effectiveSyncId = existing.syncId.ifBlank {
+            receivedDocIdsById[existing.id] ?: generateSyncId("rec")
+        }
+        val targetSyncStatus = if (!syncEnabled) {
+            SyncStatus.LOCAL_ONLY
+        } else if (fs == null && !requireCloudSync) {
+            SyncStatus.SYNCED
+        } else {
+            SyncStatus.PENDING_UPLOAD
+        }
+
+        val localMatch = receivedAmountDao.getReceivedAmountBySyncId(effectiveSyncId)
+            ?: receivedAmountDao.getReceivedAmountById(existing.id)
+        val updatedRows = if (localMatch == null) {
+            receivedAmountDao.upsertReceivedAmount(
                 existing.copy(
                     yardId = reassignedYard?.id ?: existing.yardId,
                     yardNameSnapshot = reassignedYard?.name?.trim() ?: existing.yardNameSnapshot,
@@ -1504,12 +1968,31 @@ class YardExpenseRepository(
                     isAudited = false,
                     auditedByName = null,
                     auditedAt = null,
+                    syncId = effectiveSyncId,
+                    syncStatus = targetSyncStatus.name,
+                ),
+            )
+            1
+        } else if (activeActor.isManager) {
+            receivedAmountDao.updateReceivedAmount(
+                localMatch.copy(
+                    yardId = reassignedYard?.id ?: localMatch.yardId,
+                    yardNameSnapshot = reassignedYard?.name?.trim() ?: localMatch.yardNameSnapshot,
+                    source = newSource.name,
+                    customSourceTitle = cleanCustomTitle,
+                    amountIqd = newAmountIqd,
+                    note = cleanNote,
+                    isAudited = false,
+                    auditedByName = null,
+                    auditedAt = null,
+                    syncId = effectiveSyncId,
+                    syncStatus = targetSyncStatus.name,
                 ),
             )
         } else {
             val yardId = activeActor.assignedYardId ?: return RepoResult.Error("حسابك غير مرتبط بأي ساحة حالياً")
-            receivedAmountDao.updateReceivedAmountForOwner(
-                id = existing.id,
+            val updated = receivedAmountDao.updateReceivedAmountForOwner(
+                id = localMatch.id,
                 yardId = yardId,
                 userId = activeActor.id,
                 source = newSource.name,
@@ -1517,7 +2000,12 @@ class YardExpenseRepository(
                 amountIqd = newAmountIqd,
                 note = cleanNote,
             )
+            if (updated > 0) {
+                receivedAmountDao.updateReceivedSyncInfo(localMatch.id, effectiveSyncId, targetSyncStatus.name)
+            }
+            updated
         }
+        refreshPendingCount()
         return if (updatedRows == 0) {
             RepoResult.Error("لا يمكنك تعديل سجل يخص ساحة أخرى")
         } else {
@@ -1589,15 +2077,16 @@ class YardExpenseRepository(
 
         val fs = firestore
         val uid = currentCloudUidOrNull()
-        if (requireCloudSync && (fs == null || uid == null)) {
-            return RepoResult.Error(CLOUD_REQUIRED_MESSAGE)
-        }
+        val syncEnabled = _isInternetSyncEnabledFlow.value
+        val online = _isNetworkAvailableFlow.value
 
-        if (fs != null && uid != null) {
-            val docId = receivedDocIdsById[entity.id] ?: entity.id.toString()
+        if (entity.syncStatus == SyncStatus.SYNCED.name && syncEnabled && online && fs != null && uid != null) {
+            val docId = entity.syncId.ifBlank { receivedDocIdsById[entity.id] ?: entity.id.toString() }
             return try {
                 fs.collection("received_amounts").document(docId).delete().await()
                 receivedDocIdsById.remove(entity.id)
+                runCatching { receivedAmountDao.deleteReceivedAmount(entity) }
+                refreshPendingCount()
                 RepoResult.Success(Unit)
             } catch (e: CancellationException) {
                 throw e
@@ -1618,6 +2107,7 @@ class YardExpenseRepository(
                     return RepoResult.Error("لا يمكنك حذف سجل يخص ساحة أخرى")
                 }
             }
+            refreshPendingCount()
             RepoResult.Success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2337,6 +2827,9 @@ class YardExpenseRepository(
         const val PASSWORD_NOT_SET_MESSAGE = "لم يتم تعيين رمز دخول لهذا الحساب بعد. يرجى من المدير العام تعيين الرمز من صفحة إدارة الحسابات."
         const val ACCOUNT_DISABLED_MESSAGE = "هذا الحساب موقوف حالياً، يرجى التواصل مع المدير"
         const val CLOUD_REQUIRED_MESSAGE = "المزامنة السحابية غير متصلة حالياً. اضغط «ربط السحابة (Google)» حتى تظهر مصاريف كل الساحات مباشرة لدى المدير غسان ولا تضيع محلياً."
+        const val SYNC_PAUSED_MESSAGE = "المزامنة متوقفة — يعمل التطبيق بدون إنترنت وتحفظ البيانات محلياً فقط دون حذف أي سجل."
+        const val OFFLINE_PENDING_MESSAGE = "لا يوجد اتصال بالإنترنت — تُحفظ السجلات محلياً بحالة «بانتظار الرفع» وتُرفع تلقائياً عند عودة الشبكة."
+        const val SYNC_CONTROL_FORBIDDEN_MESSAGE = "التحكم بالمزامنة متاح للمدراء والمشرفين فقط"
         private const val MAX_AMOUNT_IQD = 1_000_000_000_000L
 
         fun defaultEmployeeNameForYard(yardName: String): String {

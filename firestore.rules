@@ -29,7 +29,7 @@ service cloud.firestore {
     // Strictly requires email_verified == true to prevent email spoofing attacks.
     function isBootstrappedManager() {
       return isSignedIn() &&
-        request.auth.token.email == 'kgccjxgvuyh@gmail.com' &&
+        request.auth.token.email == 'shrktfydkrbla@gmail.com' &&
         request.auth.token.email_verified == true;
     }
 

@@ -10,7 +10,7 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const DATABASE_ID = "ai-studio-android-da9a7a98-7baa-44a6-a26c-542bfd9a5a6e";
 const MANAGER_UID = "manager_uid_1";
-const MANAGER_EMAIL = "kgccjxgvuyh@gmail.com";
+const MANAGER_EMAIL = "shrktfydkrbla@gmail.com";
 const WORKER_A_UID = "worker_a_123";
 const WORKER_B_UID = "worker_b_456";
 

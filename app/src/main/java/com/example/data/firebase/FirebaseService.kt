@@ -157,7 +157,7 @@ data class FirebaseConfigStatus(
 )
 
 object FirebaseService {
-    const val BOOTSTRAPPED_MANAGER_EMAIL = "kgccjxgvuyh@gmail.com"
+    const val BOOTSTRAPPED_MANAGER_EMAIL = "shrktfydkrbla@gmail.com"
     private const val TAG = "FirebaseService"
 
     @Volatile

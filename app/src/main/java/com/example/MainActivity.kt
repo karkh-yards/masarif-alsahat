@@ -433,6 +433,8 @@ private fun YardExpensesApp(
                         onUpdateAccountRole = viewModel::updateWorker,
                         onToggleInternetSync = viewModel::toggleInternetSync,
                         onSyncPendingNow = viewModel::syncPendingNow,
+                        onConnectCloud = connectCloudAccount,
+                        onShareCloud = viewModel::shareCloudWithEmail,
                     )
                 }
             }

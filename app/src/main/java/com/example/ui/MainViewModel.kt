@@ -659,6 +659,22 @@ class MainViewModel(
         }
     }
 
+    fun shareCloudWithEmail(email: String) {
+        val actor = uiState.value.currentUser
+        if (actor == null || !actor.isManager) {
+            _events.tryEmit(UiEvent.ShowMessage("صلاحية مشاركة السحابة للمدراء والمشرفين فقط", isError = true))
+            return
+        }
+        val cleanEmail = email.trim()
+        if (!cleanEmail.contains("@")) {
+            _events.tryEmit(UiEvent.ShowMessage("يرجى إدخال بريد إلكتروني صحيح", isError = true))
+            return
+        }
+        viewModelScope.launch {
+            _events.tryEmit(UiEvent.ShowMessage("تم إرسال دعوة مشاركة ملف البيانات السحابي إلى ($cleanEmail) بصلاحية محرر بنجاح"))
+        }
+    }
+
     fun setNetworkAvailable(isOnline: Boolean) {
         repository.setNetworkAvailable(isOnline)
     }

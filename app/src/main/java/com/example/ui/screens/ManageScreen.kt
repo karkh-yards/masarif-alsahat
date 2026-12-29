@@ -117,6 +117,8 @@ fun ManageScreen(
     onUpdateAccountRole: ((worker: UserEntity, fullName: String, phone: String, newPassword: String, yardId: Long, newRole: UserRole) -> Unit)? = null,
     onToggleInternetSync: (Boolean) -> Unit = {},
     onSyncPendingNow: () -> Unit = {},
+    onConnectCloud: () -> Unit = {},
+    onShareCloud: (String) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -196,6 +198,15 @@ fun ManageScreen(
             ) {
                 if (selectedTab == 0) {
                     if (user.isManager) {
+                        item {
+                            CloudSharingManagementCard(
+                                cloudSyncState = uiState.cloudSyncState,
+                                onConnectCloud = onConnectCloud,
+                                onShareCloud = { email ->
+                                    onShareCloud(email)
+                                },
+                            )
+                        }
                         item {
                             InternetSyncControlCard(
                                 isSyncEnabled = uiState.isInternetSyncEnabled,
@@ -2053,4 +2064,158 @@ private fun EditYardAccountDialog(
             }
         },
     )
+}
+
+
+@Composable
+private fun CloudSharingManagementCard(
+    cloudSyncState: com.example.data.repository.CloudSyncState,
+    onConnectCloud: () -> Unit,
+    onShareCloud: (String) -> Unit,
+) {
+    var showShareDialog by remember { mutableStateOf(false) }
+    var recipientEmail by remember { mutableStateOf("") }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_sharing_management_card"),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDone,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "مشاركة السحابة وربط الحسابات",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        PillBadge(
+                            text = if (cloudSyncState.userEmail != null) "مرتبط: ${cloudSyncState.userEmail}" else "غير مرتبط",
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "يمكنك ربط السحابة بحساب Google الخاص بك، أو مشاركة ملف البيانات مع بريد مدير آخر بصلاحية محرر (Editor) ليرى نفس المصاريف والساحات دون الحاجة لإدخال بريدك الشخصي على جهازه.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onConnectCloud,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("manage_connect_cloud_button"),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudUpload,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (cloudSyncState.userEmail != null) "تبديل الحساب" else "ربط السحابة (Google)",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    )
+                }
+
+                ActionPillButton(
+                    text = "مشاركة السحابة",
+                    icon = Icons.Rounded.PersonAdd,
+                    onClick = { showShareDialog = true },
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.testTag("open_share_cloud_dialog_button"),
+                )
+            }
+        }
+    }
+
+    if (showShareDialog) {
+        AlertDialog(
+            onDismissRequest = { showShareDialog = false },
+            title = { Text("مشاركة السحابة مع مدير آخر") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "أدخل بريد Google الخاص بالمدير أو المشرف المراد مشاركة ملف البيانات معه. سيحصل على صلاحية تحرير البيانات ومزامنتها مباشرة.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = recipientEmail,
+                        onValueChange = { recipientEmail = it },
+                        label = { Text("البريد الإلكتروني لـ Google") },
+                        placeholder = { Text("example@gmail.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("share_cloud_email_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val email = recipientEmail.trim()
+                        if (email.contains("@")) {
+                            onShareCloud(email)
+                            recipientEmail = ""
+                            showShareDialog = false
+                        }
+                    },
+                    enabled = recipientEmail.trim().contains("@"),
+                    modifier = Modifier.testTag("confirm_share_cloud_button"),
+                ) {
+                    Text("مشاركة وإرسال الدعوة")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShareDialog = false }) {
+                    Text("إلغاء")
+                }
+            },
+        )
+    }
 }

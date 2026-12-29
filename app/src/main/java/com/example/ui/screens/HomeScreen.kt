@@ -174,6 +174,44 @@ fun HomeScreen(
                 }
             }
 
+            // Google Cloud Account Connection Pill above username
+            if (uiState.isManager) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.Start,
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onConnectCloud)
+                            .testTag("home_google_account_pill"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.cloudSyncState.userEmail != null) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                                contentDescription = null,
+                                tint = if (uiState.cloudSyncState.userEmail != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = uiState.cloudSyncState.userEmail?.let { "حساب Google: $it" } ?: "ربط حساب Google (الشركة/المدير)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+
             // User Identity & Manager Controls Row
             Row(
                 modifier = Modifier

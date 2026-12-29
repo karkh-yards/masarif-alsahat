@@ -314,6 +314,7 @@ private fun YardExpensesApp(
                 errorMessage = uiState.loginError,
                 onLogin = viewModel::loginWithCredentials,
                 onClearError = viewModel::clearLoginError,
+                onConnectCloud = connectCloudAccount,
             )
         } else {
             AnimatedContent(
